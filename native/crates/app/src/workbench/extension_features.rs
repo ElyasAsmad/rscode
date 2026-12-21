@@ -679,6 +679,11 @@ fn blocks_widths(blocks: &[crate::markdown::Block], ui_font: &gpui::Font, window
             Block::List { items, .. } => items.iter().map(|item| blocks_widths(item, ui_font, window)).fold(ColumnWidths::default(), ColumnWidths::widest),
             Block::Quote(blocks) => blocks_widths(blocks, ui_font, window),
             Block::Rule => ColumnWidths::default(),
+            // A row as wide as its cells side by side.
+            Block::Table(rows) => rows
+                .iter()
+                .map(|row| row.iter().map(|cell| inline_widths(&cell.inline, ui_font, window)).fold(ColumnWidths::default(), |sum, cell| ColumnWidths { min: sum.min + cell.min, max: sum.max + cell.max }))
+                .fold(ColumnWidths::default(), ColumnWidths::widest),
         };
         widths = widths.widest(block_widths);
     }

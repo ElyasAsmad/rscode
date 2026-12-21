@@ -9,7 +9,7 @@ use serde_json::Value;
 use super::Workbench;
 use super::editor_view::font_info::EditorFont;
 use super::text_selection::{TextSurface, text_rows};
-use crate::markdown::{Block, HtmlStyle, Inline};
+use crate::markdown::{Block, CellAlign, HtmlStyle, Inline, TableCell};
 
 const UI_FONT: &str = ".SystemUIFont";
 const EDITOR_FONT: &str = "Menlo";
@@ -106,7 +106,32 @@ impl Workbench {
                 color.a *= 0.5;
                 div().mb(px(-4.)).mx(px(-8.)).h(px(1.)).bg(color)
             }
+            Block::Table(rows) => self.markdown_table(id, rows, style, cx),
         }
+    }
+
+    /// The browser's table, which hoverWidget.css leaves unstyled: columns as wide as their widest cell, cells 2px
+    /// apart (`border-spacing: 2px`) with 1px of padding, `th` bold and centered, `align` placing a cell's text.
+    fn markdown_table(&self, id: &str, rows: &[Vec<TableCell>], style: MarkdownStyle, cx: &mut Context<Self>) -> Div {
+        let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
+        let mut grid = div().grid().grid_cols_max_content(columns.max(1) as u16).gap(px(2.)).line_height(px(style.line_height));
+        for (row_index, row) in rows.iter().enumerate() {
+            for column in 0..columns {
+                let Some(cell) = row.get(column) else {
+                    grid = grid.child(div());
+                    continue;
+                };
+                let align = cell.align.or(cell.header.then_some(CellAlign::Center));
+                let content = self.markdown_inline(&format!("{id}-{row_index}-{column}"), &cell.inline, style, cx);
+                let cell = div().p(px(1.)).flex().items_center().child(content);
+                grid = grid.child(match align {
+                    Some(CellAlign::Center) => cell.justify_center(),
+                    Some(CellAlign::Right) => cell.justify_end(),
+                    Some(CellAlign::Left) | None => cell,
+                });
+            }
+        }
+        grid
     }
 
     /// `tokenizeToString` of the code in the language its alias names, else the model's, in the editor's font

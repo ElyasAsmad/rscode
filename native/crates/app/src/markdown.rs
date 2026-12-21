@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 
-use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use serde_json::Value;
 
 #[cfg(test)]
@@ -18,6 +18,24 @@ pub enum Block {
     List { start: Option<u64>, items: Vec<Vec<Block>> },
     Quote(Vec<Block>),
     Rule,
+    /// A GFM pipe table, or a `<table>` kept with `supportHtml`: its rows of cells, the header row's first.
+    Table(Vec<Vec<TableCell>>),
+}
+
+/// A `<th>` or `<td>`: its text, and its `align` (marked's from the delimiter row, or the `align` attribute
+/// `allowedMarkdownHtmlAttributes` keeps).
+#[derive(Debug, Default, PartialEq)]
+pub struct TableCell {
+    pub inline: Inline,
+    pub header: bool,
+    pub align: Option<CellAlign>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CellAlign {
+    Left,
+    Center,
+    Right,
 }
 
 /// The text of a paragraph or heading with its styled ranges and, with `supportThemeIcons`, its `$(icon)`s.
@@ -113,6 +131,8 @@ pub fn plain_text(blocks: &[Block]) -> String {
             Block::List { items, .. } => lines.extend(items.iter().map(|item| plain_text(item))),
             Block::Quote(blocks) => lines.push(plain_text(blocks)),
             Block::Rule => {}
+            // innerText: a row's cells a tab apart.
+            Block::Table(rows) => lines.extend(rows.iter().map(|row| row.iter().map(|cell| cell.inline.text.as_str()).collect::<Vec<_>>().join("\t"))),
         }
     }
     let text = lines.join("\n");
@@ -126,9 +146,10 @@ pub fn plain_text(blocks: &[Block]) -> String {
     collapsed
 }
 
-/// `renderMarkdown`'s parse with marked's GFM defaults. Of inline HTML only `<span>` tags count, with `supportHtml` or,
-/// without it, in a trusted string (its `renderer.html` override keeps those and drops the rest); their text stays in
-/// either case, and other tags render nothing.
+/// `renderMarkdown`'s parse with marked's GFM defaults, tables included. Of inline HTML only `<span>` tags count, with
+/// `supportHtml` or, without it, in a trusted string (its `renderer.html` override keeps those and drops the rest); their
+/// text stays in either case, and other tags render nothing. An HTML block renders only with `supportHtml`, as the
+/// sanitizer leaves it (`html_block`).
 pub fn parse(markdown: &MarkdownString) -> Vec<Block> {
     parse_blocks(markdown, false)
 }
@@ -145,8 +166,8 @@ fn parse_blocks(markdown: &MarkdownString, label_images: bool) -> Vec<Block> {
         Some((end, _)) => format!("{}…", &markdown.value[..end]),
         None => markdown.value.to_owned(),
     };
-    let mut builder = Builder { markdown, stack: vec![Container::Root(Vec::new())], styles: Vec::new(), html_spans: Vec::new(), html_span_count: 0, links: 0, image_alt: None, label_images };
-    for event in Parser::new_ext(&value, Options::ENABLE_STRIKETHROUGH) {
+    let mut builder = Builder { markdown, stack: vec![Container::Root(Vec::new())], styles: Vec::new(), html_spans: Vec::new(), html_span_count: 0, links: 0, image_alt: None, label_images, html_block: None };
+    for event in Parser::new_ext(&value, Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES) {
         builder.event(event);
     }
     match builder.stack.pop() {
@@ -163,6 +184,11 @@ enum Container {
     List { start: Option<u64>, items: Vec<Vec<Block>> },
     Item(Vec<Block>),
     Quote(Vec<Block>),
+    /// The rows so far and, of a GFM table, each column's alignment.
+    Table { rows: Vec<Vec<TableCell>>, alignments: Vec<Alignment> },
+    Row { cells: Vec<TableCell>, header: bool },
+    /// A cell, with the number of styles open outside it: the parser closes the ones opened in it at its end.
+    Cell { cell: TableCell, styles: usize },
 }
 
 #[derive(Clone)]
@@ -186,6 +212,8 @@ struct Builder<'a, 'b> {
     /// The alt text of the image being parsed, while `label_images` replaces it.
     image_alt: Option<String>,
     label_images: bool,
+    /// The raw text of the HTML block being parsed, with `supportHtml`.
+    html_block: Option<String>,
 }
 
 impl Builder<'_, '_> {
@@ -199,7 +227,12 @@ impl Builder<'_, '_> {
             Event::HardBreak => self.text("\n", false),
             Event::Rule => self.push_block(Block::Rule),
             Event::InlineHtml(html) => self.inline_html(&html),
-            Event::Html(_) | Event::FootnoteReference(_) | Event::TaskListMarker(_) => {}
+            Event::Html(html) => {
+                if let Some(block) = &mut self.html_block {
+                    block.push_str(&html);
+                }
+            }
+            Event::FootnoteReference(_) | Event::TaskListMarker(_) => {}
             Event::InlineMath(text) | Event::DisplayMath(text) => self.text(&text, false),
         }
     }
@@ -226,6 +259,23 @@ impl Builder<'_, '_> {
                 self.links += 1;
                 return self.styles.push(Style::Link(self.allowed_link(&dest_url), self.links));
             }
+            Tag::HtmlBlock => return self.html_block = self.markdown.support_html.then(String::new),
+            Tag::Table(alignments) => Container::Table { rows: Vec::new(), alignments },
+            Tag::TableHead => Container::Row { cells: Vec::new(), header: true },
+            Tag::TableRow => Container::Row { cells: Vec::new(), header: false },
+            Tag::TableCell => {
+                let (header, column) = match self.stack.last() {
+                    Some(Container::Row { cells, header }) => (*header, cells.len()),
+                    _ => (false, 0),
+                };
+                let align = match self.stack.iter().rev().find_map(|container| if let Container::Table { alignments, .. } = container { Some(alignments) } else { None }).and_then(|alignments| alignments.get(column)) {
+                    Some(Alignment::Left) => Some(CellAlign::Left),
+                    Some(Alignment::Center) => Some(CellAlign::Center),
+                    Some(Alignment::Right) => Some(CellAlign::Right),
+                    _ => None,
+                };
+                Container::Cell { cell: TableCell { header, align, ..TableCell::default() }, styles: self.styles.len() }
+            }
             _ => return,
         };
         self.stack.push(container);
@@ -234,6 +284,12 @@ impl Builder<'_, '_> {
     fn end(&mut self, tag: TagEnd) {
         match tag {
             TagEnd::Strong | TagEnd::Emphasis | TagEnd::Strikethrough | TagEnd::Link => drop(self.styles.pop()),
+            TagEnd::HtmlBlock => {
+                if let Some(html) = self.html_block.take() {
+                    self.html_block(&html);
+                }
+            }
+            TagEnd::TableCell | TagEnd::TableHead | TagEnd::TableRow | TagEnd::Table => self.close_table_part(),
             TagEnd::Image => {
                 if let Some(alt) = self.image_alt.take() {
                     let label = if alt.is_empty() {
@@ -265,10 +321,35 @@ impl Builder<'_, '_> {
                         return;
                     }
                     Container::Root(_) => unreachable!("the root never closes"),
+                    Container::Table { .. } | Container::Row { .. } | Container::Cell { .. } => unreachable!("table parts close in close_table_part"),
                 };
                 self.push_block(block);
             }
             _ => {}
+        }
+    }
+
+    /// Closes the cell, row or table on top of the stack into its parent.
+    fn close_table_part(&mut self) {
+        match self.stack.pop() {
+            Some(Container::Cell { mut cell, styles }) => {
+                // The browser closes the elements a cell leaves open at its end.
+                self.styles.truncate(styles);
+                self.html_spans.clear();
+                trim_end(&mut cell.inline);
+                match self.stack.last_mut() {
+                    Some(Container::Row { cells, .. }) => cells.push(cell),
+                    _ => {}
+                }
+            }
+            Some(Container::Row { cells, .. }) => {
+                if let Some(Container::Table { rows, .. }) = self.stack.last_mut() {
+                    rows.push(cells);
+                }
+            }
+            Some(Container::Table { rows, .. }) => self.push_block(Block::Table(rows)),
+            Some(other) => self.stack.push(other),
+            None => {}
         }
     }
 
@@ -286,6 +367,9 @@ impl Builder<'_, '_> {
         }
         if let Some(Container::Code { text: code_text, .. }) = self.stack.last_mut() {
             return code_text.push_str(text);
+        }
+        if matches!(self.stack.last(), Some(Container::Table { .. } | Container::Row { .. })) {
+            return;
         }
         if matches!(self.stack.last(), Some(Container::Item(_) | Container::Quote(_) | Container::Root(_))) {
             self.stack.push(Container::Paragraph(Inline::default()));
@@ -335,7 +419,15 @@ impl Builder<'_, '_> {
             (span.html.inline_block, span.html.border_radius) = (innermost.inline_block, innermost.border_radius);
         }
         let support_icons = self.markdown.support_theme_icons && !code;
-        let Some(Container::Paragraph(inline) | Container::Heading(_, inline)) = self.stack.last_mut() else { return };
+        let inline = match self.stack.last_mut() {
+            Some(Container::Paragraph(inline) | Container::Heading(_, inline)) => inline,
+            // The browser's `th { font-weight: bold }`.
+            Some(Container::Cell { cell, .. }) => {
+                span.bold |= cell.header;
+                &mut cell.inline
+            }
+            _ => return,
+        };
         let mut rest = text;
         while !rest.is_empty() {
             let (before, icon, after) = match support_icons.then(|| split_icon(rest)).flatten() {
@@ -369,6 +461,192 @@ impl Builder<'_, '_> {
         }
     }
 
+    /// An HTML block with `supportHtml`, as `sanitizeRenderedMarkdown` leaves it: tables of `<tr>`, `<th>` and `<td>` with
+    /// their `align`; `<b>`, `<strong>`, `<i>`, `<em>`, `<s>`, `<del>`, `<span style>` and `<a href>` as in a paragraph;
+    /// `<br>` a line break; `<p>`, `<div>` and the other blocks a new paragraph. Other tags render nothing and keep their
+    /// text; runs of white space collapse to one space, as the browser lays the text out.
+    fn html_block(&mut self, html: &str) {
+        let depth = self.stack.len();
+        let styles = self.styles.len();
+        let mut rest = html;
+        while !rest.is_empty() {
+            if let Some(comment) = rest.strip_prefix("<!--") {
+                rest = comment.find("-->").map_or("", |end| &comment[end + 3..]);
+                continue;
+            }
+            let is_tag = rest.starts_with('<') && rest[1..].starts_with(|char: char| char.is_ascii_alphabetic() || char == '/' || char == '!' || char == '?');
+            if is_tag && let Some(end) = rest.find('>') {
+                self.html_tag(&rest[..=end]);
+                rest = &rest[end + 1..];
+                continue;
+            }
+            let end = rest[1..].find('<').map_or(rest.len(), |end| end + 1);
+            self.html_text(&decode_entities(&rest[..end]));
+            rest = &rest[end..];
+        }
+        // The elements the block leaves open close at its end.
+        while self.stack.len() > depth {
+            self.close_html_container();
+        }
+        self.styles.truncate(styles);
+        self.html_spans.clear();
+    }
+
+    fn html_tag(&mut self, html: &str) {
+        let tag = &html[1..html.len() - 1];
+        let (closing, tag) = match tag.strip_prefix('/') {
+            Some(tag) => (true, tag),
+            None => (false, tag),
+        };
+        let name_end = tag.find(|char: char| char.is_ascii_whitespace() || char == '/').unwrap_or(tag.len());
+        let name = tag[..name_end].to_ascii_lowercase();
+        let attributes = &tag[name_end..];
+        let style = match name.as_str() {
+            "b" | "strong" => Some(Style::Bold),
+            "i" | "em" => Some(Style::Italic),
+            "s" | "del" | "strike" => Some(Style::Strike),
+            _ => None,
+        };
+        if let Some(style) = style {
+            if !closing {
+                return self.styles.push(style);
+            }
+            let same = |open: &Style| std::mem::discriminant(open) == std::mem::discriminant(&style);
+            if let Some(index) = self.styles.iter().rposition(same) {
+                self.styles.remove(index);
+            }
+            return;
+        }
+        match (name.as_str(), closing) {
+            ("span", _) => self.inline_html(html),
+            ("a", false) => {
+                self.links += 1;
+                let link = html_attribute(attributes, "href").and_then(|href| self.allowed_link(href));
+                self.styles.push(Style::Link(link, self.links));
+            }
+            ("a", true) => {
+                if let Some(index) = self.styles.iter().rposition(|style| matches!(style, Style::Link(..))) {
+                    self.styles.remove(index);
+                }
+            }
+            ("br", _) => {
+                match self.stack.last() {
+                    Some(Container::Table { .. } | Container::Row { .. }) => return,
+                    Some(Container::Root(_) | Container::Item(_) | Container::Quote(_)) => self.stack.push(Container::Paragraph(Inline::default())),
+                    _ => {}
+                }
+                self.append("\n", false);
+            }
+            ("table", false) => {
+                self.close_html_paragraph();
+                self.stack.push(Container::Table { rows: Vec::new(), alignments: Vec::new() });
+            }
+            ("table", true) => self.close_html_until(|container| matches!(container, Container::Table { .. })),
+            ("tr", false) => {
+                self.close_html_while(|container| matches!(container, Container::Cell { .. } | Container::Row { .. }));
+                if matches!(self.stack.last(), Some(Container::Table { .. })) {
+                    self.stack.push(Container::Row { cells: Vec::new(), header: false });
+                }
+            }
+            ("tr", true) => self.close_html_until(|container| matches!(container, Container::Row { .. })),
+            ("th" | "td", false) => {
+                self.close_html_while(|container| matches!(container, Container::Cell { .. }));
+                if matches!(self.stack.last(), Some(Container::Table { .. })) {
+                    self.stack.push(Container::Row { cells: Vec::new(), header: false });
+                }
+                if matches!(self.stack.last(), Some(Container::Row { .. })) {
+                    let align = match html_attribute(attributes, "align").map(str::to_ascii_lowercase).as_deref() {
+                        Some("left") => Some(CellAlign::Left),
+                        Some("center") => Some(CellAlign::Center),
+                        Some("right") => Some(CellAlign::Right),
+                        _ => None,
+                    };
+                    self.stack.push(Container::Cell { cell: TableCell { header: name == "th", align, ..TableCell::default() }, styles: self.styles.len() });
+                }
+            }
+            ("th" | "td", true) => self.close_html_until(|container| matches!(container, Container::Cell { .. })),
+            ("p" | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote" | "pre" | "ul" | "ol" | "li" | "dl" | "dt" | "dd" | "hr" | "details" | "figure", _) => self.close_html_paragraph(),
+            _ => {}
+        }
+    }
+
+    /// Text of an HTML block: white space collapsed, none at the start of a line, and outside a paragraph or cell a new
+    /// paragraph; white space between table parts renders nothing.
+    fn html_text(&mut self, text: &str) {
+        let mut collapsed = String::with_capacity(text.len());
+        for char in text.chars() {
+            match char {
+                ' ' | '\t' | '\r' | '\x0c' | '\n' => {
+                    if !collapsed.ends_with(' ') {
+                        collapsed.push(' ');
+                    }
+                }
+                char => collapsed.push(char),
+            }
+        }
+        let at_line_start = match self.stack.last() {
+            Some(Container::Paragraph(inline)) => inline.text.is_empty() || inline.text.ends_with([' ', '\n']),
+            Some(Container::Cell { cell, .. }) => cell.inline.text.is_empty() || cell.inline.text.ends_with([' ', '\n']),
+            Some(Container::Table { .. } | Container::Row { .. }) => return,
+            Some(Container::Root(_) | Container::Item(_) | Container::Quote(_)) => {
+                if collapsed.trim_start_matches(' ').is_empty() {
+                    return;
+                }
+                self.stack.push(Container::Paragraph(Inline::default()));
+                true
+            }
+            _ => false,
+        };
+        let text = if at_line_start { collapsed.trim_start_matches(' ') } else { collapsed.as_str() };
+        if !text.is_empty() {
+            self.append(text, false);
+        }
+    }
+
+    /// Closes the paragraph an HTML block's text opened.
+    fn close_html_paragraph(&mut self) {
+        if matches!(self.stack.last(), Some(Container::Paragraph(_))) {
+            self.close_html_container();
+        }
+    }
+
+    /// Closes the containers on top of the stack while `matches` holds of them.
+    fn close_html_while(&mut self, matches: impl Fn(&Container) -> bool) {
+        while self.stack.last().is_some_and(&matches) {
+            self.close_html_container();
+        }
+    }
+
+    /// A closing tag: closes the containers up to the innermost one it matches, if one is open in the table.
+    fn close_html_until(&mut self, matches: impl Fn(&Container) -> bool) {
+        let open = self.stack.iter().rev().take_while(|container| matches!(container, Container::Paragraph(_) | Container::Table { .. } | Container::Row { .. } | Container::Cell { .. })).any(&matches);
+        if !open {
+            return;
+        }
+        while let Some(top) = self.stack.last() {
+            let last = matches(top);
+            self.close_html_container();
+            if last {
+                return;
+            }
+        }
+    }
+
+    fn close_html_container(&mut self) {
+        match self.stack.last() {
+            Some(Container::Paragraph(_)) => {
+                let Some(Container::Paragraph(mut inline)) = self.stack.pop() else { unreachable!("matched above") };
+                self.html_spans.clear();
+                trim_end(&mut inline);
+                if !inline.text.is_empty() || !inline.icons.is_empty() {
+                    self.push_block(Block::Paragraph(inline));
+                }
+            }
+            Some(Container::Table { .. } | Container::Row { .. } | Container::Cell { .. }) => self.close_table_part(),
+            _ => drop(self.stack.pop()),
+        }
+    }
+
     /// The link checks of `renderMarkdown`: `data:` and `javascript:` links, and `command:` links the string does not
     /// trust, drop to their text.
     fn allowed_link(&self, href: &str) -> Option<String> {
@@ -385,6 +663,77 @@ impl Builder<'_, '_> {
         }
         Some(href.to_owned())
     }
+}
+
+/// `inline` without the spaces at its end, which the browser does not draw at the end of a line.
+fn trim_end(inline: &mut Inline) {
+    let len = inline.text.trim_end_matches(' ').len();
+    if len == inline.text.len() {
+        return;
+    }
+    inline.text.truncate(len);
+    inline.spans.retain_mut(|span| {
+        span.range.end = span.range.end.min(len);
+        span.range.start < span.range.end
+    });
+    for (at, _) in &mut inline.icons {
+        *at = (*at).min(len);
+    }
+}
+
+/// The text of `html` with its character references decoded, as the HTML parser reads them: the named ones the
+/// markdown HTML of extensions uses, and numeric ones; any other `&` stays as written.
+fn decode_entities(html: &str) -> std::borrow::Cow<'_, str> {
+    if !html.contains('&') {
+        return std::borrow::Cow::Borrowed(html);
+    }
+    let mut text = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(at) = rest.find('&') {
+        text.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let reference = rest[1..].find(';').filter(|end| *end <= 32).map(|end| &rest[1..1 + end]);
+        let decoded = reference.and_then(|reference| match reference {
+            "nbsp" => Some('\u{a0}'),
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            "middot" => Some('\u{b7}'),
+            "bull" => Some('\u{2022}'),
+            "hellip" => Some('\u{2026}'),
+            "ndash" => Some('\u{2013}'),
+            "mdash" => Some('\u{2014}'),
+            "times" => Some('\u{d7}'),
+            "copy" => Some('\u{a9}'),
+            "rarr" => Some('\u{2192}'),
+            "larr" => Some('\u{2190}'),
+            "uarr" => Some('\u{2191}'),
+            "darr" => Some('\u{2193}'),
+            "check" => Some('\u{2713}'),
+            numeric => {
+                let number = numeric.strip_prefix('#')?;
+                let code = match number.strip_prefix(['x', 'X']) {
+                    Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+                    None => number.parse().ok()?,
+                };
+                Some(char::from_u32(code).filter(|char| *char != '\0').unwrap_or('\u{fffd}'))
+            }
+        });
+        match (reference, decoded) {
+            (Some(reference), Some(char)) => {
+                text.push(char);
+                rest = &rest[reference.len() + 2..];
+            }
+            _ => {
+                text.push('&');
+                rest = &rest[1..];
+            }
+        }
+    }
+    text.push_str(rest);
+    std::borrow::Cow::Owned(text)
 }
 
 /// The first `$(name)` or `$(name~modifier)` of `text`: the text before it, the codicon id, the rest.

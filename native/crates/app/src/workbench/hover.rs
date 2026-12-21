@@ -1073,24 +1073,27 @@ pub(super) fn link_spans(blocks: &mut [Block]) -> Vec<Vec<&mut Span>> {
     let mut links: Vec<Vec<&mut Span>> = Vec::new();
     for block in blocks {
         match block {
-            Block::Paragraph(inline) | Block::Heading(_, inline) => {
-                for span in &mut inline.spans {
-                    if span.link.is_none() {
-                        continue;
-                    }
-                    let continues = links.last().is_some_and(|link| link[0].link_index == span.link_index);
-                    match links.last_mut().filter(|_| continues) {
-                        Some(link) => link.push(span),
-                        None => links.push(vec![span]),
-                    }
-                }
-            }
+            Block::Paragraph(inline) | Block::Heading(_, inline) => inline_link_spans(inline, &mut links),
             Block::List { items, .. } => items.iter_mut().for_each(|item| links.extend(link_spans(item))),
             Block::Quote(blocks) => links.extend(link_spans(blocks)),
+            Block::Table(rows) => rows.iter_mut().flatten().for_each(|cell| inline_link_spans(&mut cell.inline, &mut links)),
             Block::Code { .. } | Block::Rule => {}
         }
     }
     links
+}
+
+fn inline_link_spans<'a>(inline: &'a mut crate::markdown::Inline, links: &mut Vec<Vec<&'a mut Span>>) {
+    for span in &mut inline.spans {
+        if span.link.is_none() {
+            continue;
+        }
+        let continues = links.last().is_some_and(|link| link[0].link_index == span.link_index);
+        match links.last_mut().filter(|_| continues) {
+            Some(link) => link.push(span),
+            None => links.push(vec![span]),
+        }
+    }
 }
 
 /// hoverWidget.ts `addFocusTrap`: Tab goes from the container through the links and from the last link (the after

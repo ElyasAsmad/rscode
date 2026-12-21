@@ -353,6 +353,20 @@ impl Workbench {
                 quote.into_any_element()
             }
             Block::Rule => div().h(px(2.)).border_b(px(2.)).border_color(self.color("foreground")).into_any_element(),
+            // The browser's table: columns as wide as their widest cell, cells 2px apart, `th` bold.
+            Block::Table(rows) => {
+                let columns = rows.iter().map(Vec::len).max().unwrap_or(1).max(1);
+                let mut grid = div().grid().grid_cols_max_content(columns as u16).gap(px(2.));
+                for (row_index, row) in rows.iter().enumerate() {
+                    for column in 0..columns {
+                        grid = grid.child(match row.get(column) {
+                            Some(cell) => div().p(px(1.)).child(self.page_inline(&format!("{id}-{row_index}-{column}"), &cell.inline, FontWeight::NORMAL, cx)),
+                            None => div(),
+                        });
+                    }
+                }
+                grid.into_any_element()
+            }
         }
     }
 
@@ -526,7 +540,7 @@ fn block_margins(block: &Block) -> (f32, f32) {
         Block::Heading(3, _) => (20., 10.),
         Block::Heading(..) => (30., 10.),
         Block::Rule => (6.5, 6.5),
-        Block::Code { .. } => (0., 0.),
+        Block::Code { .. } | Block::Table(_) => (0., 0.),
         Block::Quote(blocks) => (blocks.first().map_or(0., |block| block_margins(block).0), blocks.last().map_or(0., |block| block_margins(block).1)),
     }
 }

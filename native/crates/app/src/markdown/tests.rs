@@ -121,3 +121,76 @@ fn each_span_with_a_background_is_a_box() {
     assert_eq!(boxes(&Value::Bool(true), false), expected);
     assert!(boxes(&Value::Null, false).iter().all(|(_, number)| *number == 0));
 }
+
+fn table(block: &Block) -> Vec<Vec<(&str, bool, Option<CellAlign>)>> {
+    match block {
+        Block::Table(rows) => rows.iter().map(|row| row.iter().map(|cell| (cell.inline.text.as_str(), cell.header, cell.align)).collect()).collect(),
+        other => panic!("not a table: {other:?}"),
+    }
+}
+
+/// marked's GFM default parses a pipe table: the header row, the delimiter row's alignments, the body rows.
+#[test]
+fn a_pipe_table_parses_into_a_table_block() {
+    let parsed = blocks("| A | B |\n|:--|--:|\n| x | **1** |");
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(table(&parsed[0]), [vec![("A", true, Some(CellAlign::Left)), ("B", true, Some(CellAlign::Right))], vec![("x", false, Some(CellAlign::Left)), ("1", false, Some(CellAlign::Right))]]);
+    let Block::Table(rows) = &parsed[0] else { unreachable!() };
+    // The header cells are bold (the browser's `th`), and so is the strong text of a body cell.
+    assert!(rows[0][0].inline.spans.iter().all(|span| span.bold));
+    assert!(rows[1][1].inline.spans.iter().all(|span| span.bold));
+}
+
+/// With `supportHtml` an HTML block's table stays, as the sanitizer leaves `table`, `tr`, `th`, `td`, `b` and `align`:
+/// the claude-code-usage quota tooltip, its `&nbsp;` bars a box where the span's style passes the attribute rule.
+#[test]
+fn an_html_table_with_support_html_parses_into_a_table_block() {
+    let value = "**Quota**\n\n<table>\n<tr><th align=\"left\">Window</th><th></th><th align=\"right\">Share</th></tr>\n<tr><td align=\"left\"><b>5-hour</b></td><td><span style=\"background-color:#bbbbbb;font-size:48%;border-radius:3px;\"><span style=\"background-color:#4caf50;border-radius:3px;\">&nbsp;&nbsp;</span>&nbsp;</span></td><td align=\"right\">6%</td></tr>\n</table>\n\n$(flame) On pace";
+    let parsed = parse(&MarkdownString { value, is_trusted: &Value::Null, support_theme_icons: true, support_html: true });
+    assert_eq!(parsed.len(), 3, "{parsed:#?}");
+    assert_eq!(paragraph(&parsed[0]).text, "Quota");
+    assert_eq!(
+        table(&parsed[1]),
+        [
+            vec![("Window", true, Some(CellAlign::Left)), ("", true, None), ("Share", true, Some(CellAlign::Right))],
+            vec![("5-hour", false, Some(CellAlign::Left)), ("\u{a0}\u{a0}\u{a0}", false, None), ("6%", false, Some(CellAlign::Right))]
+        ]
+    );
+    let Block::Table(rows) = &parsed[1] else { unreachable!() };
+    assert!(rows[1][0].inline.spans.iter().all(|span| span.bold));
+    // The outer span's style fails `allowedMarkdownHtmlAttributes` (`font-size`) and drops; the inner one's is kept.
+    let bar = &rows[1][1].inline.spans;
+    assert_eq!(bar.iter().map(|span| (span.range.clone(), span.html.background_color.as_deref())).collect::<Vec<_>>(), [(0..4, Some("#4caf50")), (4..6, None)]);
+    assert_eq!(paragraph(&parsed[2]).text, " On pace");
+    assert_eq!(paragraph(&parsed[2]).icons, [(0, "flame".to_owned())]);
+}
+
+/// Without `supportHtml` an untrusted string's HTML block renders nothing, as before.
+#[test]
+fn an_html_table_without_support_html_renders_nothing() {
+    let parsed = blocks("**Quota**\n\n<table>\n<tr><td>x</td></tr>\n</table>");
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(paragraph(&parsed[0]).text, "Quota");
+}
+
+/// An HTML block's text outside a table is a paragraph of its own, its white space collapsed and its tags dropped.
+#[test]
+fn html_block_text_is_a_paragraph_with_collapsed_white_space() {
+    let value = "Before\n\n<div>\n  <b>a</b>   &amp;\n  <i>b</i><br>c\n</div>";
+    let parsed = parse(&MarkdownString { value, is_trusted: &Value::Null, support_theme_icons: false, support_html: true });
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(paragraph(&parsed[1]).text, "a & b\nc");
+    let spans = &paragraph(&parsed[1]).spans;
+    assert!(spans[0].bold && !spans[0].italic);
+    assert!(spans.iter().any(|span| span.italic && &paragraph(&parsed[1]).text[span.range.clone()] == "b"));
+}
+
+/// A cell whose tags are left open closes them at its end, and a table left open closes at the end of the block.
+#[test]
+fn unclosed_html_table_parts_close_at_the_end_of_the_block() {
+    let parsed = parse(&MarkdownString { value: "<table><tr><td><b>x<td>y", is_trusted: &Value::Null, support_theme_icons: false, support_html: true });
+    assert_eq!(table(&parsed[0]), [vec![("x", false, None), ("y", false, None)]]);
+    let Block::Table(rows) = &parsed[0] else { unreachable!() };
+    assert!(rows[0][1].inline.spans.iter().all(|span| !span.bold));
+    assert_eq!(super::plain_text(&parsed), "x y");
+}
