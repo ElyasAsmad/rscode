@@ -1535,19 +1535,7 @@ impl Workbench {
                 // The browser's `hr`: a 1px inset border on each side.
                 Block::Rule => div().border_1().border_color(gpui::rgb(0x808080)).into_any_element(),
                 // The browser's table: columns as wide as their widest cell, cells 2px apart.
-                Block::Table(rows) => {
-                    let columns = rows.iter().map(Vec::len).max().unwrap_or(1).max(1);
-                    let mut grid = div().grid().grid_cols_max_content(columns as u16).gap(px(2.));
-                    for (row_index, row) in rows.iter().enumerate() {
-                        for column in 0..columns {
-                            grid = grid.child(match row.get(column) {
-                                Some(cell) => div().p(px(1.)).child(self.setting_markdown_text(&format!("{id}-{row_index}-{column}"), &cell.inline, cell.header, window, cx)),
-                                None => div(),
-                            });
-                        }
-                    }
-                    grid.into_any_element()
-                }
+                Block::Table(rows) => super::markdown_view::table_grid(rows, |row, column, cell| div().child(self.setting_markdown_text(&format!("{id}-{row}-{column}"), &cell.inline, cell.header, window, cx))).into_any_element(),
             });
         }
         column

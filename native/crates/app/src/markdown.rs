@@ -170,6 +170,7 @@ fn parse_blocks(markdown: &MarkdownString, label_images: bool) -> Vec<Block> {
     for event in Parser::new_ext(&value, Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES) {
         builder.event(event);
     }
+    builder.close_open_tables();
     match builder.stack.pop() {
         Some(Container::Root(blocks)) => blocks,
         _ => unreachable!("every container closes before the root"),
@@ -238,6 +239,9 @@ impl Builder<'_, '_> {
     }
 
     fn start(&mut self, tag: Tag) {
+        if matches!(self.stack.last(), Some(Container::Table { .. } | Container::Row { .. })) && matches!(tag, Tag::Paragraph | Tag::Heading { .. } | Tag::CodeBlock(_) | Tag::List(_) | Tag::BlockQuote(_)) {
+            self.close_open_tables();
+        }
         let container = match tag {
             Tag::Paragraph => Container::Paragraph(Inline::default()),
             Tag::Heading { level, .. } => Container::Heading(level as u8, Inline::default()),
@@ -356,6 +360,25 @@ impl Builder<'_, '_> {
     fn push_block(&mut self, block: Block) {
         match self.stack.last_mut().expect("the root") {
             Container::Root(blocks) | Container::Item(blocks) | Container::Quote(blocks) => blocks.push(block),
+            // Markdown between an HTML block's `<td>` and `</td>`: its text goes on in the cell, a line below the text
+            // before it.
+            Container::Cell { cell, .. } => {
+                let inline = match block {
+                    Block::Paragraph(inline) | Block::Heading(_, inline) => inline,
+                    block => {
+                        let text = plain_text(std::slice::from_ref(&block));
+                        Inline { spans: vec![Span { range: 0..text.len(), ..Span::default() }], text, ..Inline::default() }
+                    }
+                };
+                let target = &mut cell.inline;
+                if !target.text.is_empty() && !inline.text.is_empty() {
+                    target.text.push('\n');
+                }
+                let offset = target.text.len();
+                target.text.push_str(&inline.text);
+                target.spans.extend(inline.spans.into_iter().map(|span| Span { range: span.range.start + offset..span.range.end + offset, bold: span.bold || cell.header, ..span }));
+                target.icons.extend(inline.icons.into_iter().map(|(at, icon)| (at + offset, icon)));
+            }
             _ => {}
         }
     }
@@ -476,20 +499,37 @@ impl Builder<'_, '_> {
             }
             let is_tag = rest.starts_with('<') && rest[1..].starts_with(|char: char| char.is_ascii_alphabetic() || char == '/' || char == '!' || char == '?');
             if is_tag && let Some(end) = rest.find('>') {
-                self.html_tag(&rest[..=end]);
+                let tag = &rest[..=end];
                 rest = &rest[end + 1..];
+                // DOMPurify's `FORBID_CONTENTS`: these elements go with their text.
+                if let Some(name) = forbidden_contents(tag) {
+                    rest = find_ignore_ascii_case(rest, &format!("</{name}")).map_or("", |close| rest[close..].find('>').map_or("", |end| &rest[close + end + 1..]));
+                    continue;
+                }
+                self.html_tag(tag);
                 continue;
             }
-            let end = rest[1..].find('<').map_or(rest.len(), |end| end + 1);
+            // The first character is text even when it is a `<` that opens no tag.
+            let first = rest.chars().next().map_or(1, char::len_utf8);
+            let end = rest[first..].find('<').map_or(rest.len(), |end| end + first);
             self.html_text(&decode_entities(&rest[..end]));
             rest = &rest[end..];
         }
-        // The elements the block leaves open close at its end.
-        while self.stack.len() > depth {
+        // marked hands the browser its whole output in one parse, so a table goes on across a blank line into the next
+        // block (`close_open_tables` ends it); the inline elements and the text the block leaves open end with it.
+        while self.stack.len() > depth && matches!(self.stack.last(), Some(Container::Paragraph(_))) {
             self.close_html_container();
         }
         self.styles.truncate(styles);
         self.html_spans.clear();
+    }
+
+    /// Closes the HTML table parts a block before left open: at the end of the markdown, and before a markdown block
+    /// that starts in a table but outside a cell, which the browser lays out before the table instead.
+    fn close_open_tables(&mut self) {
+        while matches!(self.stack.last(), Some(Container::Table { .. } | Container::Row { .. } | Container::Cell { .. })) {
+            self.close_html_container();
+        }
     }
 
     fn html_tag(&mut self, html: &str) {
@@ -521,7 +561,7 @@ impl Builder<'_, '_> {
             ("span", _) => self.inline_html(html),
             ("a", false) => {
                 self.links += 1;
-                let link = html_attribute(attributes, "href").and_then(|href| self.allowed_link(href));
+                let link = html_attribute(attributes, "href").and_then(|href| self.allowed_link(&decode_entities(href)));
                 self.styles.push(Style::Link(link, self.links));
             }
             ("a", true) => {
@@ -663,6 +703,19 @@ impl Builder<'_, '_> {
         }
         Some(href.to_owned())
     }
+}
+
+/// The name of a start tag whose element DOMPurify drops with its contents: `DEFAULT_FORBID_CONTENTS` less the elements
+/// `allowedMarkdownHtmlTags` keeps (`colgroup`, `thead`, `video`).
+fn forbidden_contents(tag: &str) -> Option<&'static str> {
+    const FORBIDDEN: [&str; 23] = ["annotation-xml", "audio", "desc", "foreignobject", "head", "iframe", "math", "mi", "mn", "mo", "ms", "mtext", "noembed", "noframes", "noscript", "plaintext", "script", "selectedcontent", "style", "svg", "template", "title", "xmp"];
+    let name = tag.strip_prefix('<')?.split(|char: char| char.is_ascii_whitespace() || char == '>' || char == '/').next()?;
+    FORBIDDEN.into_iter().find(|forbidden| name.eq_ignore_ascii_case(forbidden))
+}
+
+/// The byte offset of the first `needle` in `haystack`, ASCII case ignored.
+fn find_ignore_ascii_case(haystack: &str, needle: &str) -> Option<usize> {
+    haystack.as_bytes().windows(needle.len()).position(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
 }
 
 /// `inline` without the spaces at its end, which the browser does not draw at the end of a line.

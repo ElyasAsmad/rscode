@@ -194,3 +194,42 @@ fn unclosed_html_table_parts_close_at_the_end_of_the_block() {
     assert!(rows[0][1].inline.spans.iter().all(|span| !span.bold));
     assert_eq!(super::plain_text(&parsed), "x y");
 }
+
+fn html(value: &str) -> Vec<Block> {
+    parse(&MarkdownString { value, is_trusted: &Value::Null, support_theme_icons: false, support_html: true })
+}
+
+/// A text node that starts with a character of more than one byte (rscode#1437 review).
+#[test]
+fn html_text_that_starts_with_a_multi_byte_character_parses() {
+    assert_eq!(table(&html("<table><tr><td>✓</td><td>—</td><td><b>Ä</b> 😀</td></tr></table>")[0]), [vec![("✓", false, None), ("—", false, None), ("Ä 😀", false, None)]]);
+}
+
+/// marked's output is one browser parse: a table goes on across a blank line, and markdown between `<td>` and `</td>`
+/// renders in the cell.
+#[test]
+fn an_html_table_goes_on_across_blank_lines_and_markdown() {
+    assert_eq!(table(&html("<table>\n<tr><td>a</td></tr>\n\n<tr><td>b</td></tr>\n</table>")[0]), [vec![("a", false, None)], vec![("b", false, None)]]);
+    let parsed = html("<table><tr><td>\n\n**md**\n\n</td></tr></table>\n\nafter");
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(table(&parsed[0]), [vec![("md", false, None)]]);
+    let Block::Table(rows) = &parsed[0] else { unreachable!() };
+    assert!(rows[0][0].inline.spans.iter().all(|span| span.bold));
+    assert_eq!(paragraph(&parsed[1]).text, "after");
+}
+
+/// An `href` is read with its character references decoded, before the link checks.
+#[test]
+fn an_html_link_href_is_decoded_before_the_link_checks() {
+    let parsed = html("<div><a href=\"https://x.dev/?a=1&amp;b=2\">x</a> <a href=\"command&#58;foo\">y</a></div>");
+    let links: Vec<_> = paragraph(&parsed[0]).spans.iter().map(|span| span.link.as_deref()).collect();
+    assert_eq!(links, [Some("https://x.dev/?a=1&b=2"), None, None]);
+}
+
+/// The elements DOMPurify drops with their contents render nothing; the allowed ones keep their text.
+#[test]
+fn forbidden_contents_render_nothing() {
+    let parsed = html("<div>a<style>.x{color:red}</style><SCRIPT>alert(1)</script>b<svg><title>t</title></svg>c</div>");
+    assert_eq!(paragraph(&parsed[0]).text, "abc");
+    assert_eq!(table(&html("<table><thead><tr><th>h</th></tr></thead></table>")[0]), [vec![("h", true, None)]]);
+}

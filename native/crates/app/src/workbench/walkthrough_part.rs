@@ -354,19 +354,7 @@ impl Workbench {
             }
             Block::Rule => div().h(px(2.)).border_b(px(2.)).border_color(self.color("foreground")).into_any_element(),
             // The browser's table: columns as wide as their widest cell, cells 2px apart, `th` bold.
-            Block::Table(rows) => {
-                let columns = rows.iter().map(Vec::len).max().unwrap_or(1).max(1);
-                let mut grid = div().grid().grid_cols_max_content(columns as u16).gap(px(2.));
-                for (row_index, row) in rows.iter().enumerate() {
-                    for column in 0..columns {
-                        grid = grid.child(match row.get(column) {
-                            Some(cell) => div().p(px(1.)).child(self.page_inline(&format!("{id}-{row_index}-{column}"), &cell.inline, FontWeight::NORMAL, cx)),
-                            None => div(),
-                        });
-                    }
-                }
-                grid.into_any_element()
-            }
+            Block::Table(rows) => super::markdown_view::table_grid(rows, |row, column, cell| div().child(self.page_inline(&format!("{id}-{row}-{column}"), &cell.inline, FontWeight::NORMAL, cx))).into_any_element(),
         }
     }
 
