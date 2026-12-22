@@ -280,11 +280,12 @@ enum SkippedKind {
 impl Skip {
     /// The index in `open` of the element an end tag `name` ends. One of a foreign element ends it from any element in
     /// it but an HTML one, one of an HTML element does not reach out of an integration point, and `</template>` always
-    /// ends the innermost template.
+    /// ends the innermost template. Only the innermost 256 are looked through, so that many end tags in a deep element
+    /// stay cheap; one that would end an element further out is ignored, and what follows stays hidden.
     fn ended_by(&self, name: &str) -> Option<usize> {
         let template = name.eq_ignore_ascii_case("template");
         let mut in_integration = false;
-        for (index, element) in self.open.iter().enumerate().rev() {
+        for (index, element) in self.open.iter().enumerate().rev().take(256) {
             let html = matches!(element.kind, SkippedKind::Html);
             let blocked = !(template && html) && (matches!(element.kind, SkippedKind::Integration(1..)) || html && in_integration);
             if !blocked && name.eq_ignore_ascii_case(element.name) {
@@ -341,6 +342,7 @@ impl Builder<'_, '_> {
             Tag::Emphasis => return self.style_tag("em", false),
             Tag::Strikethrough => return self.style_tag("del", false),
             Tag::Image { .. } if self.label_images => return self.image_alt = Some(String::new()),
+            Tag::Link { .. } if self.skip.is_some() => return,
             Tag::Link { dest_url, .. } => {
                 self.links += 1;
                 return self.styles.link = Some((self.allowed_link(&dest_url), self.links));
@@ -455,8 +457,12 @@ impl Builder<'_, '_> {
     }
 
     /// Opens or closes one of `STYLE_TAGS`. A cell is a marker in the browser's list of active formatting elements: an end
-    /// tag in it does not reach the elements open outside.
+    /// tag in it does not reach the elements open outside. Markdown's tags in a skipped element are part of it: they open
+    /// and close nothing outside.
     fn style_tag(&mut self, name: &str, closing: bool) {
+        if self.skip.is_some() {
+            return;
+        }
         let Some(tag) = STYLE_TAGS.iter().position(|tag| *tag == name) else { return };
         if !closing {
             self.styles.tags[tag] += 1;
@@ -465,9 +471,11 @@ impl Builder<'_, '_> {
         }
     }
 
-    /// The end of a link, which does not reach one open outside the cell either.
+    /// The end of a link, which does not reach one open outside the cell or the skipped element either.
     fn close_link(&mut self) {
-        self.styles.link = self.outside_styles().and_then(|outside| outside.link.clone());
+        if self.skip.is_none() {
+            self.styles.link = self.outside_styles().and_then(|outside| outside.link.clone());
+        }
     }
 
     /// The styles open outside the innermost open cell, `None` outside a cell.
@@ -765,11 +773,6 @@ impl Builder<'_, '_> {
                     self.skip = None;
                 }
                 continue;
-            }
-            // Blink's `kMaximumHTMLParserDOMTreeDepth`: what is deeper stays skipped, to its end and past it.
-            if skip.open.len() >= 512 {
-                skip.raw = Some("plaintext");
-                return "";
             }
             let in_foreign = skip.open.last().is_some_and(|element| element.foreign);
             let root = ["svg", "math"].into_iter().find(|name| is_tag_name(&tag[1..], name));

@@ -456,6 +456,32 @@ fn an_end_tag_closes_only_its_own_element() {
     assert!(parsed.len() == 2 && parsed.iter().flat_map(|block| &paragraph(block).spans).all(|span| span.bold), "{parsed:?}");
 }
 
+/// Markdown emphasis and links in a skipped element go with it, and do not close what is open outside.
+#[test]
+fn markdown_styles_in_a_forbidden_element_go_with_it() {
+    for (source, bold) in [
+        ("<template>\n\n**hidden </template>visible**", false),
+        ("<template>\n\n[hidden </template>visible](https://x.dev)", false),
+        ("<div><b><template>\n\n**hidden** </template>visible", true),
+        ("<div><b><!--\n\n**hidden**\n\n<p>hidden -->visible", true),
+    ] {
+        let parsed = html(source);
+        let spans: Vec<_> = parsed.iter().flat_map(|block| &paragraph(block).spans).map(|span| (span.bold, span.link.is_some())).collect();
+        assert_eq!((crate::markdown::plain_text(&parsed).trim(), spans), ("visible", vec![(bold, false)]), "{source}");
+    }
+}
+
+/// A skipped element ends at any depth, also of the kinds whose end tags look through the elements open in them.
+#[test]
+fn a_deep_forbidden_element_ends_with_its_end_tags() {
+    for name in ["template", "svg"] {
+        let parsed = html(&format!("<div>{}hidden{}after</div>", format!("<{name}>").repeat(2_000), format!("</{name}>").repeat(2_000)));
+        assert_eq!(paragraph(&parsed[0]).text, "after", "{name}");
+    }
+    // One end tag too few keeps the rest hidden.
+    assert_eq!(html(&format!("<div>{}{}after</div>", "<template>".repeat(600), "</template>".repeat(599))), []);
+}
+
 /// However deep the styles are, an end tag closes one of them, and `<a>` does not nest.
 #[test]
 fn deep_styles_close_one_at_a_time() {
