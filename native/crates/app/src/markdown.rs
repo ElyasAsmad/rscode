@@ -78,8 +78,9 @@ pub struct Span {
 /// `border-radius` of the innermost span.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct HtmlStyle {
-    pub color: Option<String>,
-    pub background_color: Option<String>,
+    /// The texts of a `<span>` share its colors.
+    pub color: Option<Arc<str>>,
+    pub background_color: Option<Arc<str>>,
     pub inline_block: bool,
     /// In pixels.
     pub border_radius: Option<f32>,
@@ -169,7 +170,7 @@ fn parse_blocks(markdown: &MarkdownString, label_images: bool) -> Vec<Block> {
         Some((end, _)) => format!("{}…", &markdown.value[..end]),
         None => markdown.value.to_owned(),
     };
-    let mut builder = Builder { markdown, stack: vec![Container::Root(Vec::new())], styles: OpenStyles::default(), html_spans: Vec::new(), html_span_count: 0, links: 0, image_alt: None, label_images, html_block: None, skip: None };
+    let mut builder = Builder { markdown, stack: vec![Container::Root(Vec::new())], styles: OpenStyles::default(), html_spans: Vec::new(), html_span_count: 0, links: 0, image_alt: None, label_images, html_block: None, skip: None, skip_budget: 1_000_000 };
     for event in Parser::new_ext(&value, Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES) {
         builder.event(event);
     }
@@ -250,6 +251,8 @@ struct Builder<'a, 'b> {
     html_block: Option<String>,
     /// The element DOMPurify drops with its contents that is open, while the parser skips to its end.
     skip: Option<Skip>,
+    /// The elements the end tags that end none may still look through (`Skip::ended_by`).
+    skip_budget: usize,
 }
 
 /// An open element of `FORBID_CONTENTS`: the elements open from it on that decide where it ends, the raw text element
@@ -280,22 +283,31 @@ enum SkippedKind {
 impl Skip {
     /// The index in `open` of the element an end tag `name` ends. One of a foreign element ends it from any element in
     /// it but an HTML one, one of an HTML element does not reach out of an integration point, and `</template>` always
-    /// ends the innermost template. Only the innermost 256 are looked through, so that many end tags in a deep element
-    /// stay cheap; one that would end an element further out is ignored, and what follows stays hidden.
-    fn ended_by(&self, name: &str) -> Option<usize> {
+    /// ends the innermost template. An end tag that ends an element pays for its search by closing what it looked
+    /// through; the others share `budget`, so that many of them in a deep element stay cheap. Once it is spent, each
+    /// looks through the innermost 64 only; one that would end an element further out is ignored, and what follows stays
+    /// hidden.
+    fn ended_by(&self, name: &str, budget: &mut usize) -> Option<usize> {
         let template = name.eq_ignore_ascii_case("template");
         let mut in_integration = false;
-        for (index, element) in self.open.iter().enumerate().rev().take(256) {
+        for (index, element) in self.open.iter().enumerate().rev() {
+            let looked_through = self.open.len() - index;
+            if looked_through > (*budget).max(64) {
+                *budget = 0;
+                return None;
+            }
             let html = matches!(element.kind, SkippedKind::Html);
             let blocked = !(template && html) && (matches!(element.kind, SkippedKind::Integration(1..)) || html && in_integration);
             if !blocked && name.eq_ignore_ascii_case(element.name) {
                 return Some(index);
             }
             if !template && (blocked || html) {
+                *budget = budget.saturating_sub(looked_through);
                 return None;
             }
             in_integration |= matches!(element.kind, SkippedKind::Integration(_));
         }
+        *budget = budget.saturating_sub(self.open.len());
         None
     }
 }
@@ -764,7 +776,7 @@ impl Builder<'_, '_> {
                     continue;
                 }
                 let name = name.split(|char: char| char.is_ascii_whitespace() || matches!(char, '>' | '/')).next().unwrap_or_default();
-                if let Some(index) = skip.ended_by(name) {
+                if let Some(index) = skip.ended_by(name, &mut self.skip_budget) {
                     skip.open.truncate(index);
                 } else if let Some(SkippedElement { kind: SkippedKind::Integration(html), .. }) = skip.open.last_mut() {
                     *html = html.saturating_sub(1);
@@ -1263,11 +1275,11 @@ fn span_style(value: &str) -> Option<HtmlStyle> {
     let mut rest = value;
     if let Some(after) = rest.strip_prefix("color:") {
         let (color, after) = css_color_declaration(after)?;
-        (style.color, rest) = (Some(color.to_owned()), after);
+        (style.color, rest) = (Some(color.into()), after);
     }
     if let Some(after) = rest.strip_prefix("background-color:") {
         let (color, after) = css_color_declaration(after)?;
-        (style.background_color, rest) = (Some(color.to_owned()), after);
+        (style.background_color, rest) = (Some(color.into()), after);
     }
     if let Some(after) = rest.strip_prefix("display:inline-block;") {
         (style.inline_block, rest) = (true, after);

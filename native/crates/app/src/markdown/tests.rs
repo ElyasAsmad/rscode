@@ -83,7 +83,7 @@ fn styled(value: &str, is_trusted: &Value, support_html: bool) -> Vec<(String, H
 }
 
 fn color(color: &str) -> HtmlStyle {
-    HtmlStyle { color: Some(color.to_owned()), ..HtmlStyle::default() }
+    HtmlStyle { color: Some(color.into()), ..HtmlStyle::default() }
 }
 
 /// markdownRenderer.ts `allowedMarkdownHtmlAttributes`: a span keeps its `style` only when the whole value is color,
@@ -113,7 +113,7 @@ fn a_span_keeps_only_the_styles_the_sanitizer_allows() {
 #[test]
 fn html_spans_count_with_support_html_or_in_trusted_strings() {
     let value = "a <span style=\"color:#00ff00;\">b <span style=\"color:#ff0000;\">c</span> d</span> e";
-    let colors = |spans: Vec<(String, HtmlStyle)>| spans.into_iter().map(|(text, style)| (text, style.color)).collect::<Vec<_>>();
+    let colors = |spans: Vec<(String, HtmlStyle)>| spans.into_iter().map(|(text, style)| (text, style.color.map(|color| color.to_string()))).collect::<Vec<_>>();
     let expected = [("a ", None), ("b ", Some("#00ff00")), ("c", Some("#ff0000")), (" d", Some("#00ff00")), (" e", None)].map(|(text, color)| (text.to_owned(), color.map(str::to_owned)));
     assert_eq!(colors(styled(value, &Value::Null, true)), expected);
     assert_eq!(colors(styled(value, &Value::Bool(true), false)), expected);
@@ -471,6 +471,14 @@ fn markdown_styles_in_a_forbidden_element_go_with_it() {
     }
 }
 
+/// The texts of a `<span>` share its colors, as those of a link its target.
+#[test]
+fn the_texts_of_a_span_share_its_colors() {
+    let parsed = html("<div><span style=\"color:#ff0000;background-color:#00ff00;\">a<b>b</b>c</span></div>");
+    let styles: Vec<_> = paragraph(&parsed[0]).spans.iter().map(|span| (span.html.color.as_ref().unwrap(), span.html.background_color.as_ref().unwrap())).collect();
+    assert!(styles.len() == 3 && styles.iter().all(|(color, background)| std::sync::Arc::ptr_eq(color, styles[0].0) && std::sync::Arc::ptr_eq(background, styles[0].1)), "{styles:?}");
+}
+
 /// A skipped element ends at any depth, also of the kinds whose end tags look through the elements open in them.
 #[test]
 fn a_deep_forbidden_element_ends_with_its_end_tags() {
@@ -478,6 +486,9 @@ fn a_deep_forbidden_element_ends_with_its_end_tags() {
         let parsed = html(&format!("<div>{}hidden{}after</div>", format!("<{name}>").repeat(2_000), format!("</{name}>").repeat(2_000)));
         assert_eq!(paragraph(&parsed[0]).text, "after", "{name}");
     }
+    // The end tag of the outermost one ends all of them, after others that end none.
+    let parsed = html(&format!("<div><template>{}hidden</x></template>after</div>", "<svg>".repeat(2_000)));
+    assert_eq!(paragraph(&parsed[0]).text, "after");
     // One end tag too few keeps the rest hidden.
     assert_eq!(html(&format!("<div>{}{}after</div>", "<template>".repeat(600), "</template>".repeat(599))), []);
 }

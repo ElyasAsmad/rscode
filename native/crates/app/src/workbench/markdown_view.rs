@@ -238,7 +238,7 @@ impl Workbench {
     /// references paragraph at scm.css' sizes, 12px `git-branch` and 14px `tag`, `target` and `cloud`.
     /// shortcut: the span's `title` (the full name of a cut label) shows no tooltip.
     fn markdown_box(&self, id: &str, inline: &Inline, range: Range<usize>, html: &HtmlStyle, style: MarkdownStyle, cx: &mut Context<Self>) -> Div {
-        let resolve = |color: &Option<String>| color.as_deref().and_then(|color| self.css_value_color(color));
+        let resolve = |color: &Option<std::sync::Arc<str>>| color.as_deref().and_then(|color| self.css_value_color(color));
         let foreground = resolve(&html.color).unwrap_or(style.foreground);
         let icon_size = |icon: &str| match icon {
             "git-branch" if inline.labels => 12.,

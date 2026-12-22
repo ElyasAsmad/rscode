@@ -1259,7 +1259,7 @@ fn history_item_reference_labels_are_rounded_boxes_in_one_row(cx: &mut TestAppCo
     assert_eq!(inline.text, "\u{a0}\u{a0}main\u{a0}\u{a0}\u{a0}\u{a0}origin/main\u{a0}\u{a0}\u{a0}\u{a0}v0.21.0\u{a0}\u{a0}");
     assert_eq!(inline.icons, [(2, "target".to_owned()), (14, "cloud".to_owned()), (33, "tag".to_owned())]);
     let colors: Vec<_> = workbench.update(cx, |workbench, _| {
-        let resolve = |color: &Option<String>| color.as_deref().and_then(|color| workbench.css_value_color(color));
+        let resolve = |color: &Option<std::sync::Arc<str>>| color.as_deref().and_then(|color| workbench.css_value_color(color));
         let mut boxes: Vec<_> = inline.spans.iter().map(|span| (span.html_box, resolve(&span.html.color), resolve(&span.html.background_color), span.html.border_radius)).collect();
         boxes.dedup();
         let color = |key: &str| Some(workbench.color(key));
