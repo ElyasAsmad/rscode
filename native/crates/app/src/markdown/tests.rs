@@ -336,6 +336,14 @@ fn only_a_real_end_tag_ends_a_forbidden_element() {
         "<div><template><svg><template></template>secret</svg></template>ok</div>",
         "<div><svg><style/>secret</svg>ok</div>",
         "<div><noscript><template></noscript>secret</template></noscript>ok</div>",
+        // A CDATA section is text in SVG, and a comment up to the first `>` in HTML.
+        "<div><svg><![CDATA[ > </svg> ]]>secret</svg>ok</div>",
+        "<div><template><![CDATA[ > </template>ok</div>",
+        // A comment and a CDATA section go on over a blank line, a comment outside the element too.
+        "<div><template><!-- a\n\n<p></template> -->secret</template>ok</p>",
+        "<div><svg><![CDATA[ a\n\n<p></svg> ]]>secret</svg>ok</p>",
+        "<div><!-- a\n\nhidden\n\n<p>hidden --> ok</p>",
+        "<div><svg a=\"\n\nsecret\n\n<p></svg>ok</p>",
         // The `/` of an unquoted attribute value does not close the element.
         "<div><svg a=b/>secret</svg>ok</div>",
         "<div><svg a=/>secret</svg>ok</div>",
@@ -383,12 +391,28 @@ fn a_nested_cell_closes_its_own_elements() {
     }
 }
 
+/// A `<table>` directly in a table ends that one.
+#[test]
+fn a_table_outside_the_cells_of_a_table_ends_it() {
+    let parsed = html("<table><tr><td>a</td></tr><table><tr><td>b</td></tr></table>");
+    assert_eq!(parsed.iter().map(table).collect::<Vec<_>>(), [[vec![("a", false, None)]], [vec![("b", false, None)]]]);
+}
+
+/// However deep the styles are, an end tag closes one of them, and `<a>` does not nest.
+#[test]
+fn deep_styles_close_one_at_a_time() {
+    let parsed = html(&format!("<div>{}x</b>y{}z</div>", "<b>".repeat(600), "</b>".repeat(599)));
+    assert_eq!(paragraph(&parsed[0]).spans.iter().map(|span| span.bold).collect::<Vec<_>>(), [true, true, false]);
+    let parsed = html("<div><a href=\"https://x.dev\">x<a href=\"https://y.dev\">y</a>z</div>");
+    assert_eq!(paragraph(&parsed[0]).spans.iter().map(|span| span.link.as_deref()).collect::<Vec<_>>(), [Some("https://x.dev"), Some("https://y.dev"), None]);
+}
+
 /// Any order of tags and markdown parses without a panic: the containers of both stay balanced.
 #[test]
 fn mixed_html_and_markdown_never_panics() {
-    const PARTS: [&str; 48] = [
+    const PARTS: [&str; 50] = [
         "<table>", "</table>", "<tr>", "</tr>", "<td>", "</td>", "<th align=\"right\">", "</th>", "<div>", "</div>", "<p>", "</p>", "<br>", "<b>", "</b>", "<i>", "</i>", "<a href=\"https://x.dev\">", "</a>", "<span style=\"color:#fff;\">", "</span>",
-        "<template>", "</template>", "<script>", "</script>", "<svg/>", "<svg>", "</svg>", "<title>", "&", "<!--", "-->", "\n", "\n\n", "\n\n", "\n\n", "\n\n> ", "\n\n- ", "\n- ", "  \n  ", "\n\n# ", "\n\n| a | b |\n|---|---|\n| ", " | ", "**", "*", "`", "é", "x",
+        "<template>", "</template>", "<script>", "</script>", "<svg/>", "<svg>", "</svg>", "<title>", "&", "<![CDATA[", "]]>", "<!--", "-->", "\n", "\n\n", "\n\n", "\n\n", "\n\n> ", "\n\n- ", "\n- ", "  \n  ", "\n\n# ", "\n\n| a | b |\n|---|---|\n| ", " | ", "**", "*", "`", "é", "x",
     ];
     let mut state = 1u32;
     for _ in 0..20_000 {

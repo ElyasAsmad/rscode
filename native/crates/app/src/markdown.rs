@@ -1,6 +1,7 @@
 //! markdownRenderer.ts `renderMarkdown` up to the DOM: an `IMarkdownString` parsed (pulldown-cmark in place of
 //! marked) into the blocks and styled text the views draw.
 
+use std::rc::Rc;
 use std::ops::Range;
 
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
@@ -166,7 +167,7 @@ fn parse_blocks(markdown: &MarkdownString, label_images: bool) -> Vec<Block> {
         Some((end, _)) => format!("{}…", &markdown.value[..end]),
         None => markdown.value.to_owned(),
     };
-    let mut builder = Builder { markdown, stack: vec![Container::Root(Vec::new())], styles: Vec::new(), html_spans: Vec::new(), html_span_count: 0, links: 0, image_alt: None, label_images, html_block: None, skip: None };
+    let mut builder = Builder { markdown, stack: vec![Container::Root(Vec::new())], styles: OpenStyles::default(), html_spans: Vec::new(), html_span_count: 0, links: 0, image_alt: None, label_images, html_block: None, skip: None };
     for event in Parser::new_ext(&value, Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES) {
         builder.event(event);
     }
@@ -188,26 +189,52 @@ enum Container {
     /// The rows so far and, of a GFM table, each column's alignment.
     Table { rows: Vec<Vec<TableCell>>, alignments: Vec<Alignment> },
     Row { cells: Vec<TableCell>, header: bool },
-    /// A cell, with the number of styles open outside it, which no end tag in it closes while its own close at its end,
-    /// and the HTML tables open in it, whose text is laid out in it (`nested_table_tag`), each with its open cell.
-    Cell { cell: TableCell, styles: usize, tables: Vec<Option<NestedCell>> },
+    /// A cell, with the HTML tables open in it, whose text is laid out in it (`nested_table_tag`): for each, whether a
+    /// cell of it is open. `outside` has what was open where the cell and each of those started, the innermost last.
+    Cell { cell: TableCell, outside: Vec<Outside>, tables: Vec<bool> },
 }
 
-#[derive(Clone)]
 enum Style {
     Bold,
     Italic,
     Strike,
-    Link(Option<String>, usize),
+    Link,
+}
+
+/// The open styles as a text reads them, so that neither a text nor an end tag looks through the elements: how many of
+/// each are open, and the link with its number. `<a>` does not nest, a second one ends the first.
+#[derive(Clone, Default)]
+struct OpenStyles {
+    bold: usize,
+    italic: usize,
+    strike: usize,
+    link: Option<(Rc<Option<String>>, usize)>,
+}
+
+/// What is open outside a cell: its end tags do not reach these, and its end leaves only these open.
+#[derive(Clone, Default)]
+struct Outside {
+    styles: OpenStyles,
+    /// The number of the last `<span>` opened before it.
+    spans: usize,
+}
+
+/// An open `<span>`: its number, its own style, and the index in `html_spans` of the one whose color and whose background
+/// its text has.
+struct OpenSpan {
+    number: usize,
+    style: HtmlStyle,
+    color: Option<usize>,
+    background: Option<usize>,
 }
 
 struct Builder<'a, 'b> {
     markdown: &'a MarkdownString<'b>,
     stack: Vec<Container>,
-    styles: Vec<Style>,
+    styles: OpenStyles,
     /// The `<span>`s open in the current paragraph, each with its number and the style the sanitizer keeps (none when
     /// it drops it).
-    html_spans: Vec<(usize, HtmlStyle)>,
+    html_spans: Vec<OpenSpan>,
     /// The `<span>`s opened so far.
     html_span_count: usize,
     links: usize,
@@ -220,18 +247,13 @@ struct Builder<'a, 'b> {
     skip: Option<Skip>,
 }
 
-/// An open cell of a table in a cell: the styles open and the `<span>`s opened before it.
-#[derive(Clone, Copy)]
-struct NestedCell {
-    styles: usize,
-    spans: usize,
-}
-
 /// An open element of `FORBID_CONTENTS`: the elements open from it on that decide where it ends, the raw text element
-/// open (itself or one in it), whose text holds no tags up to its first end tag, and the stack depth where it opened,
-/// below which a block that ends is kept.
+/// open (itself or one in it), whose text holds no tags up to its first end tag, the end of the comment or CDATA section
+/// that is open, and the stack depth where it opened, below which a block that ends is kept. A comment that goes on in
+/// the next HTML block is one without elements.
 struct Skip {
     open: Vec<SkippedElement>,
+    until: Option<&'static str>,
     raw: Option<&'static str>,
     depth: usize,
 }
@@ -310,13 +332,13 @@ impl Builder<'_, '_> {
             Tag::List(start) => Container::List { start, items: Vec::new() },
             Tag::Item => Container::Item(Vec::new()),
             Tag::BlockQuote(_) => Container::Quote(Vec::new()),
-            Tag::Strong => return self.styles.push(Style::Bold),
-            Tag::Emphasis => return self.styles.push(Style::Italic),
-            Tag::Strikethrough => return self.styles.push(Style::Strike),
+            Tag::Strong => return self.styles.bold += 1,
+            Tag::Emphasis => return self.styles.italic += 1,
+            Tag::Strikethrough => return self.styles.strike += 1,
             Tag::Image { .. } if self.label_images => return self.image_alt = Some(String::new()),
             Tag::Link { dest_url, .. } => {
                 self.links += 1;
-                return self.styles.push(Style::Link(self.allowed_link(&dest_url), self.links));
+                return self.styles.link = Some((Rc::new(self.allowed_link(&dest_url)), self.links));
             }
             Tag::HtmlBlock => return self.html_block = self.markdown.support_html.then(String::new),
             Tag::Table(alignments) => Container::Table { rows: Vec::new(), alignments },
@@ -333,7 +355,7 @@ impl Builder<'_, '_> {
                     Some(Alignment::Right) => Some(CellAlign::Right),
                     _ => None,
                 };
-                Container::Cell { cell: TableCell { header, align, ..TableCell::default() }, styles: self.styles.len(), tables: Vec::new() }
+                Container::Cell { cell: TableCell { header, align, ..TableCell::default() }, outside: vec![self.outside()], tables: Vec::new() }
             }
             _ => return,
         };
@@ -343,10 +365,10 @@ impl Builder<'_, '_> {
     fn end(&mut self, tag: TagEnd) {
         match tag {
             // The innermost style of its kind: an HTML element left open in it stays open after it.
-            TagEnd::Strong => self.close_style(|style| matches!(style, Style::Bold)),
-            TagEnd::Emphasis => self.close_style(|style| matches!(style, Style::Italic)),
-            TagEnd::Strikethrough => self.close_style(|style| matches!(style, Style::Strike)),
-            TagEnd::Link => self.close_style(|style| matches!(style, Style::Link(..))),
+            TagEnd::Strong => self.close_style(Style::Bold),
+            TagEnd::Emphasis => self.close_style(Style::Italic),
+            TagEnd::Strikethrough => self.close_style(Style::Strike),
+            TagEnd::Link => self.close_style(Style::Link),
             TagEnd::HtmlBlock => {
                 if let Some(html) = self.html_block.take() {
                     self.html_block(&html);
@@ -400,9 +422,11 @@ impl Builder<'_, '_> {
     /// Closes the cell, row or table on top of the stack into its parent.
     fn close_table_part(&mut self) {
         match self.stack.pop() {
-            Some(Container::Cell { mut cell, styles, .. }) => {
+            Some(Container::Cell { mut cell, outside, .. }) => {
                 // The browser closes the elements a cell leaves open at its end.
-                self.styles.truncate(styles);
+                if let Some(outside) = outside.into_iter().next() {
+                    self.styles = outside.styles;
+                }
                 self.html_spans.clear();
                 trim_end(&mut cell.inline);
                 match self.stack.last_mut() {
@@ -421,23 +445,26 @@ impl Builder<'_, '_> {
         }
     }
 
-    /// Opens the style of an HTML element, up to the depth the browser nests elements to (Blink's
-    /// `kMaximumHTMLParserDOMTreeDepth`): each text reads all the open ones.
-    fn open_style(&mut self, style: Style) {
-        if self.styles.len() < 512 {
-            self.styles.push(style);
-        }
+    fn outside(&self) -> Outside {
+        Outside { styles: self.styles.clone(), spans: self.html_span_count }
     }
 
-    /// Removes the innermost open style that `matches`. A cell is a marker in the browser's list of active formatting
-    /// elements: an end tag in it does not reach the elements open outside.
-    fn close_style(&mut self, matches: impl Fn(&Style) -> bool) {
+    /// Closes the innermost open style of a kind. A cell is a marker in the browser's list of active formatting elements:
+    /// an end tag in it does not reach the elements open outside.
+    fn close_style(&mut self, style: Style) {
+        let none = OpenStyles::default();
         let outside = match self.stack.iter().rev().find(|container| matches!(container, Container::Cell { .. })) {
-            Some(Container::Cell { styles, tables, .. }) => tables.iter().rev().flatten().next().map_or(*styles, |cell| cell.styles),
-            _ => 0,
+            Some(Container::Cell { outside, .. }) => outside.last().map_or(&none, |outside| &outside.styles),
+            _ => &none,
         };
-        if let Some(index) = self.styles[outside..].iter().rposition(matches) {
-            self.styles.remove(outside + index);
+        let (open, outside) = match style {
+            Style::Bold => (&mut self.styles.bold, outside.bold),
+            Style::Italic => (&mut self.styles.italic, outside.italic),
+            Style::Strike => (&mut self.styles.strike, outside.strike),
+            Style::Link => return self.styles.link.clone_from(&outside.link),
+        };
+        if *open > outside {
+            *open -= 1;
         }
     }
 
@@ -524,26 +551,17 @@ impl Builder<'_, '_> {
     }
 
     fn append(&mut self, text: &str, code: bool) {
-        let mut span = Span { code, ..Span::default() };
-        for style in &self.styles {
-            match style {
-                Style::Bold => span.bold = true,
-                Style::Italic => span.italic = true,
-                Style::Strike => span.strike = true,
-                Style::Link(link, index) => (span.link, span.link_index) = (link.clone(), *index),
-            }
+        let mut span = Span { code, bold: self.styles.bold > 0, italic: self.styles.italic > 0, strike: self.styles.strike > 0, ..Span::default() };
+        if let Some((link, index)) = &self.styles.link {
+            (span.link, span.link_index) = ((**link).clone(), *index);
         }
-        for (number, html) in &self.html_spans {
-            if html.color.is_some() {
-                span.html.color.clone_from(&html.color);
+        if let Some(innermost) = self.html_spans.last() {
+            (span.html.inline_block, span.html.border_radius) = (innermost.style.inline_block, innermost.style.border_radius);
+            span.html.color = innermost.color.and_then(|index| self.html_spans[index].style.color.clone());
+            if let Some(background) = innermost.background.map(|index| &self.html_spans[index]) {
+                span.html.background_color.clone_from(&background.style.background_color);
+                span.html_box = background.number;
             }
-            if html.background_color.is_some() {
-                span.html.background_color.clone_from(&html.background_color);
-                span.html_box = *number;
-            }
-        }
-        if let Some((_, innermost)) = self.html_spans.last() {
-            (span.html.inline_block, span.html.border_radius) = (innermost.inline_block, innermost.border_radius);
         }
         let support_icons = self.markdown.support_theme_icons && !code;
         let inline = match self.stack.last_mut() {
@@ -598,15 +616,19 @@ impl Builder<'_, '_> {
         match kept.then(|| html_span_tag(html)).flatten() {
             Some(HtmlTag::Open(style)) => {
                 self.html_span_count += 1;
-                self.html_spans.push((self.html_span_count, style));
+                let index = self.html_spans.len();
+                let parent = self.html_spans.last();
+                let color = style.color.as_ref().map(|_| index).or(parent.and_then(|parent| parent.color));
+                let background = style.background_color.as_ref().map(|_| index).or(parent.and_then(|parent| parent.background));
+                self.html_spans.push(OpenSpan { number: self.html_span_count, style, color, background });
             }
             Some(HtmlTag::Close) => {
                 // As in `close_style`, not a span open outside the cell.
                 let outside = match self.stack.last() {
-                    Some(Container::Cell { tables, .. }) => tables.iter().rev().flatten().next().map_or(0, |cell| cell.spans),
+                    Some(Container::Cell { outside, tables, .. }) if !tables.is_empty() => outside.last().map_or(0, |outside| outside.spans),
                     _ => 0,
                 };
-                self.html_spans.pop_if(|(number, _)| *number > outside);
+                self.html_spans.pop_if(|span| span.number > outside);
             }
             None => {}
         }
@@ -623,13 +645,21 @@ impl Builder<'_, '_> {
                 rest = self.skip_html(rest);
                 continue;
             }
-            if let Some(after) = after_comment(rest) {
+            if rest.starts_with("<!--") {
+                // One without its end in this block goes on, over the markdown, into the next.
+                let Some(after) = after_comment(rest) else {
+                    self.skip = Some(Skip { open: Vec::new(), until: Some("-->"), raw: None, depth: self.stack.len() });
+                    break;
+                };
                 rest = after;
                 continue;
             }
             if starts_tag(rest) {
-                // The HTML parser drops a tag the text ends in.
-                let Some(end) = tag_end(rest) else { break };
+                // The HTML parser drops a tag the text ends in; a skipped element's contents still go.
+                let Some(end) = tag_end(rest) else {
+                    self.start_skip(rest);
+                    break;
+                };
                 let tag = &rest[..=end];
                 rest = &rest[end + 1..];
                 if !self.start_skip(tag) {
@@ -657,7 +687,7 @@ impl Builder<'_, '_> {
         let Some(name) = forbidden_contents(tag) else { return false };
         let foreign = matches!(name, "svg" | "math");
         if !(foreign && is_self_closing(tag)) {
-            self.skip = Some(Skip { open: vec![SkippedElement { name, kind: if foreign { SkippedKind::Foreign } else { SkippedKind::Html }, foreign }], raw: raw_text_element(tag), depth: self.stack.len() });
+            self.skip = Some(Skip { open: vec![SkippedElement { name, kind: if foreign { SkippedKind::Foreign } else { SkippedKind::Html }, foreign }], until: None, raw: raw_text_element(tag), depth: self.stack.len() });
         }
         true
     }
@@ -666,12 +696,32 @@ impl Builder<'_, '_> {
     fn skip_html<'h>(&mut self, html: &'h str) -> &'h str {
         let mut rest = html;
         while let Some(skip) = &mut self.skip {
+            if let Some(end) = skip.until {
+                let Some(at) = rest.find(end) else { return "" };
+                rest = &rest[at + end.len()..];
+                skip.until = None;
+                if skip.open.is_empty() {
+                    self.skip = None;
+                }
+                continue;
+            }
             // `<plaintext>` has no end tag: the rest of the document is its text.
             let Some(at) = rest.find('<').filter(|_| skip.raw != Some("plaintext")) else { return "" };
             rest = &rest[at..];
-            if skip.raw.is_none() && let Some(after) = after_comment(rest) {
-                rest = after;
-                continue;
+            if skip.raw.is_none() {
+                if rest.starts_with("<!--") {
+                    let Some(after) = after_comment(rest) else {
+                        skip.until = Some("-->");
+                        return "";
+                    };
+                    rest = after;
+                    continue;
+                }
+                // Text in foreign content, a comment up to the first `>` elsewhere.
+                if rest.starts_with("<![CDATA[") && skip.open.last().is_some_and(|element| element.foreign) {
+                    skip.until = Some("]]>");
+                    continue;
+                }
             }
             let ends_raw = skip.raw.is_some_and(|raw| rest.starts_with("</") && is_tag_name(&rest[2..], raw));
             if !(ends_raw || skip.raw.is_none() && starts_tag(rest)) {
@@ -697,6 +747,11 @@ impl Builder<'_, '_> {
                     self.skip = None;
                 }
                 continue;
+            }
+            // Blink's `kMaximumHTMLParserDOMTreeDepth`: what is deeper stays skipped, to its end and past it.
+            if skip.open.len() >= 512 {
+                skip.raw = Some("plaintext");
+                return "";
             }
             let in_foreign = skip.open.last().is_some_and(|element| element.foreign);
             let root = ["svg", "math"].into_iter().find(|name| is_tag_name(&tag[1..], name));
@@ -748,9 +803,15 @@ impl Builder<'_, '_> {
         };
         if let Some(style) = style {
             if !closing {
-                return self.open_style(style);
+                match style {
+                    Style::Bold => self.styles.bold += 1,
+                    Style::Italic => self.styles.italic += 1,
+                    Style::Strike => self.styles.strike += 1,
+                    Style::Link => {}
+                }
+                return;
             }
-            return self.close_style(|open| std::mem::discriminant(open) == std::mem::discriminant(&style));
+            return self.close_style(style);
         }
         if self.nested_table_tag(&name, closing) {
             return;
@@ -760,9 +821,9 @@ impl Builder<'_, '_> {
             ("a", false) => {
                 self.links += 1;
                 let link = html_attribute(attributes, "href").and_then(|href| self.allowed_link(&decode_entities(href)));
-                self.open_style(Style::Link(link, self.links));
+                self.styles.link = Some((Rc::new(link), self.links));
             }
-            ("a", true) => self.close_style(|style| matches!(style, Style::Link(..))),
+            ("a", true) => self.close_style(Style::Link),
             ("br", _) => {
                 match self.stack.last() {
                     Some(Container::Table { .. } | Container::Row { .. }) => return,
@@ -773,6 +834,10 @@ impl Builder<'_, '_> {
             }
             ("table", false) => {
                 self.close_html_paragraph();
+                // One in a table but outside its cells ends that table.
+                if matches!(self.stack.last(), Some(Container::Table { .. } | Container::Row { .. })) {
+                    self.close_html_until(|container| matches!(container, Container::Table { .. }));
+                }
                 self.stack.push(Container::Table { rows: Vec::new(), alignments: Vec::new() });
             }
             ("table", true) => self.close_html_until(|container| matches!(container, Container::Table { .. })),
@@ -795,7 +860,7 @@ impl Builder<'_, '_> {
                         Some("right") => Some(CellAlign::Right),
                         _ => None,
                     };
-                    self.stack.push(Container::Cell { cell: TableCell { header: name == "th", align, ..TableCell::default() }, styles: self.styles.len(), tables: Vec::new() });
+                    self.stack.push(Container::Cell { cell: TableCell { header: name == "th", align, ..TableCell::default() }, outside: vec![self.outside()], tables: Vec::new() });
                 }
             }
             ("th" | "td", true) => self.close_html_until(|container| matches!(container, Container::Cell { .. })),
@@ -811,10 +876,14 @@ impl Builder<'_, '_> {
     /// A tag of a table in a cell: its rows are lines of the outer cell and its cells a tab apart, as `plain_text` writes
     /// a table. Written there at once, since a table per level would copy the innermost text once for each of them.
     fn nested_table_tag(&mut self, name: &str, closing: bool) -> bool {
-        let Some(Container::Cell { tables, .. }) = self.stack.last_mut() else { return false };
+        let spans = self.html_span_count;
+        let Some(Container::Cell { outside, tables, .. }) = self.stack.last_mut() else { return false };
         match name {
             "table" if !closing => {
-                tables.push(None);
+                // One in a table but outside its cells ends that table.
+                if tables.last() != Some(&false) {
+                    tables.push(false);
+                }
                 self.separate_in_cell("\n");
                 return true;
             }
@@ -823,13 +892,16 @@ impl Builder<'_, '_> {
         }
         // Each of these ends the open cell of the innermost table, and the cell the elements left open in it.
         let Some(open) = tables.last_mut() else { return false };
-        if let Some(cell) = open.take() {
-            self.styles.truncate(cell.styles);
-            self.html_spans.retain(|(number, _)| *number <= cell.spans);
+        if std::mem::take(open) && let Some(cell) = outside.pop() {
+            self.styles = cell.styles;
+            while self.html_spans.pop_if(|span| span.number > cell.spans).is_some() {}
         }
         match (name, closing) {
             ("th" | "td", true) => return true,
-            ("th" | "td", false) => *open = Some(NestedCell { styles: self.styles.len(), spans: self.html_span_count }),
+            ("th" | "td", false) => {
+                *open = true;
+                outside.push(Outside { styles: self.styles.clone(), spans });
+            }
             ("table", _) => drop(tables.pop()),
             _ => {}
         }
@@ -970,11 +1042,10 @@ fn starts_tag(html: &str) -> bool {
     html.strip_prefix('<').is_some_and(|html| html.starts_with(|char: char| char.is_ascii_alphabetic() || matches!(char, '/' | '!' | '?')))
 }
 
-/// What follows the comment `html` starts with: nothing when it does not end. `<!-->` and `<!--->` are whole comments.
+/// What follows the comment `html` starts with, `None` when it does not end in it. `<!-->` and `<!--->` are whole comments.
 fn after_comment(html: &str) -> Option<&str> {
     let comment = html.strip_prefix("<!--")?;
-    let short = comment.strip_prefix('>').or_else(|| comment.strip_prefix("->"));
-    Some(short.unwrap_or_else(|| comment.find("-->").map_or("", |end| &comment[end + 3..])))
+    comment.strip_prefix('>').or_else(|| comment.strip_prefix("->")).or_else(|| comment.find("-->").map(|end| &comment[end + 3..]))
 }
 
 /// The byte offset of the `>` that ends the tag `html` starts with: one in a quoted attribute value does not.

@@ -1152,8 +1152,13 @@ struct LongTable(Vec<Vec<crate::markdown::TableCell>>);
 impl gpui::Render for LongTable {
     fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
         use gpui::{InteractiveElement, Styled};
-        let last = self.0.len() - 1;
-        crate::workbench::markdown_view::table_grid(&self.0, move |row, _, _| gpui::div().h(px(1.)).debug_selector(move || if row + 1 >= last { format!("row-{}", last - row) } else { String::new() }))
+        let last = self.0.iter().map(Vec::len).sum::<usize>() - 1;
+        let mut cell = 0;
+        crate::workbench::markdown_view::table_grid(&self.0, move |_, _, _| {
+            let from_last = last - cell;
+            cell += 1;
+            gpui::div().size(px(1.)).debug_selector(move || if from_last < 2 { format!("cell-{from_last}") } else { String::new() })
+        })
     }
 }
 
@@ -1163,8 +1168,18 @@ fn the_rows_of_a_very_long_table_do_not_overlap(cx: &mut TestAppContext) {
     let rows = (0..10_010).map(|_| vec![crate::markdown::TableCell::default()]).collect();
     let (_, cx) = cx.add_window_view(|_, _| LongTable(rows));
     cx.run_until_parked();
-    let [last, before] = ["row-0", "row-1"].map(|row| cx.debug_bounds(row).unwrap());
+    let [last, before] = ["cell-0", "cell-1"].map(|row| cx.debug_bounds(row).unwrap());
     assert!(last.top() >= before.bottom() && before.top() > px(40_000.), "{before:?} {last:?}");
+}
+
+/// Nor do more columns than a grid has lines, and none is left out.
+#[gpui::test]
+fn the_columns_of_a_very_wide_table_do_not_overlap(cx: &mut TestAppContext) {
+    let row = (0..10_010).map(|_| crate::markdown::TableCell::default()).collect();
+    let (_, cx) = cx.add_window_view(|_, _| LongTable(vec![row]));
+    cx.run_until_parked();
+    let [last, before] = ["cell-0", "cell-1"].map(|cell| cx.debug_bounds(cell).unwrap());
+    assert!(last.left() >= before.right() && before.left() > px(40_000.) && last.top() == before.top(), "{before:?} {last:?}");
 }
 
 /// scmHistory.ts' reference labels (`toHistoryItemHoverContent`, Dark Modern): each a rounded box in its colors with

@@ -393,25 +393,29 @@ impl Workbench {
 /// of padding, nothing where a row has fewer cells than the widest, each line of a cell's text at its `align` (`th`
 /// centered without one). `cell` draws one cell's content from its row and column.
 pub(super) fn table_grid(rows: &[Vec<TableCell>], mut cell: impl FnMut(usize, usize, &TableCell) -> Div) -> Div {
-    // taffy's `MAX_GRID_TRACKS`: more rows go on in a grid below, and no window reaches a column past the last track.
-    const LINES: usize = 10_000;
+    // taffy's `MAX_GRID_TRACKS`: more rows go on in a grid below, and more columns in one beside.
+    const TRACKS: usize = 10_000;
     let mut table = div().flex().flex_col().items_start().gap(px(2.));
-    for (part_index, part) in rows.chunks(LINES).enumerate() {
-        let columns = part.iter().map(Vec::len).max().unwrap_or(0).clamp(1, LINES);
-        let mut grid = div().grid().grid_cols_max_content(columns as u16).gap(px(2.));
-        // Each cell at its own row and column: a short row leaves its missing cells empty without an element for each.
-        for (row, cells) in part.iter().enumerate() {
-            for (column, content) in cells.iter().enumerate().take(LINES) {
-                let cell = cell(part_index * LINES + row, column, content).flex().items_center().p(px(1.)).row_start(row as i16 + 1).col_start(column as i16 + 1);
-                // The box of the text in the cell, then the lines in that box.
-                grid = grid.child(match content.align.or(content.header.then_some(CellAlign::Center)) {
-                    Some(CellAlign::Center) => cell.justify_center().text_center(),
-                    Some(CellAlign::Right) => cell.justify_end().text_right(),
-                    Some(CellAlign::Left) | None => cell,
-                });
+    for (part, part_rows) in rows.chunks(TRACKS).enumerate() {
+        let columns = part_rows.iter().map(Vec::len).max().unwrap_or(0);
+        let mut line = div().flex().gap(px(2.));
+        for first in (0..columns).step_by(TRACKS) {
+            let mut grid = div().flex_none().grid().grid_cols_max_content((columns - first).min(TRACKS) as u16).gap(px(2.));
+            // Each cell at its own row and column: a short row leaves its missing cells empty without an element for each.
+            for (row, cells) in part_rows.iter().enumerate() {
+                for (track, content) in cells.iter().skip(first).take(TRACKS).enumerate() {
+                    let cell = cell(part * TRACKS + row, first + track, content).flex().items_center().p(px(1.)).row_start(row as i16 + 1).col_start(track as i16 + 1);
+                    // The box of the text in the cell, then the lines in that box.
+                    grid = grid.child(match content.align.or(content.header.then_some(CellAlign::Center)) {
+                        Some(CellAlign::Center) => cell.justify_center().text_center(),
+                        Some(CellAlign::Right) => cell.justify_end().text_right(),
+                        Some(CellAlign::Left) | None => cell,
+                    });
+                }
             }
+            line = line.child(grid);
         }
-        table = table.child(grid);
+        table = table.child(line);
     }
     table
 }
