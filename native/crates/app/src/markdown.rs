@@ -58,8 +58,8 @@ pub struct Span {
     pub italic: bool,
     pub strike: bool,
     pub code: bool,
-    /// The link target, kept only where `isLinkAllowed` lets it through.
-    pub link: Option<String>,
+    /// The link target, kept only where `isLinkAllowed` lets it through; the spans of one link share it.
+    pub link: Option<Rc<str>>,
     /// Which `<a>` of the markdown the span belongs to, counted from 1; 0 outside links.
     pub link_index: usize,
     /// The link has the keyboard focus (`a:focus`); the workbench hover sets it, parsing never does.
@@ -208,7 +208,7 @@ struct OpenStyles {
     bold: usize,
     italic: usize,
     strike: usize,
-    link: Option<(Rc<Option<String>>, usize)>,
+    link: Option<(Option<Rc<str>>, usize)>,
 }
 
 /// What is open outside a cell: its end tags do not reach these, and its end leaves only these open.
@@ -338,7 +338,7 @@ impl Builder<'_, '_> {
             Tag::Image { .. } if self.label_images => return self.image_alt = Some(String::new()),
             Tag::Link { dest_url, .. } => {
                 self.links += 1;
-                return self.styles.link = Some((Rc::new(self.allowed_link(&dest_url)), self.links));
+                return self.styles.link = Some((self.allowed_link(&dest_url), self.links));
             }
             Tag::HtmlBlock => return self.html_block = self.markdown.support_html.then(String::new),
             Tag::Table(alignments) => Container::Table { rows: Vec::new(), alignments },
@@ -553,7 +553,7 @@ impl Builder<'_, '_> {
     fn append(&mut self, text: &str, code: bool) {
         let mut span = Span { code, bold: self.styles.bold > 0, italic: self.styles.italic > 0, strike: self.styles.strike > 0, ..Span::default() };
         if let Some((link, index)) = &self.styles.link {
-            (span.link, span.link_index) = ((**link).clone(), *index);
+            (span.link, span.link_index) = (link.clone(), *index);
         }
         if let Some(innermost) = self.html_spans.last() {
             (span.html.inline_block, span.html.border_radius) = (innermost.style.inline_block, innermost.style.border_radius);
@@ -697,8 +697,9 @@ impl Builder<'_, '_> {
         let mut rest = html;
         while let Some(skip) = &mut self.skip {
             if let Some(end) = skip.until {
-                let Some(at) = rest.find(end) else { return "" };
-                rest = &rest[at + end.len()..];
+                let after = if end == "-->" { after_comment_end(rest) } else { rest.find(end).map(|at| &rest[at + end.len()..]) };
+                let Some(after) = after else { return "" };
+                rest = after;
                 skip.until = None;
                 if skip.open.is_empty() {
                     self.skip = None;
@@ -821,7 +822,7 @@ impl Builder<'_, '_> {
             ("a", false) => {
                 self.links += 1;
                 let link = html_attribute(attributes, "href").and_then(|href| self.allowed_link(&decode_entities(href)));
-                self.styles.link = Some((Rc::new(link), self.links));
+                self.styles.link = Some((link, self.links));
             }
             ("a", true) => self.close_style(Style::Link),
             ("br", _) => {
@@ -998,7 +999,7 @@ impl Builder<'_, '_> {
 
     /// The link checks of `renderMarkdown`: `data:` and `javascript:` links, and `command:` links the string does not
     /// trust, drop to their text.
-    fn allowed_link(&self, href: &str) -> Option<String> {
+    fn allowed_link(&self, href: &str) -> Option<Rc<str>> {
         let lower = href.to_ascii_lowercase();
         if href.is_empty() || lower.starts_with("data:") || lower.contains("javascript:") {
             return None;
@@ -1010,7 +1011,7 @@ impl Builder<'_, '_> {
                 return None;
             }
         }
-        Some(href.to_owned())
+        Some(href.into())
     }
 }
 
@@ -1045,7 +1046,12 @@ fn starts_tag(html: &str) -> bool {
 /// What follows the comment `html` starts with, `None` when it does not end in it. `<!-->` and `<!--->` are whole comments.
 fn after_comment(html: &str) -> Option<&str> {
     let comment = html.strip_prefix("<!--")?;
-    comment.strip_prefix('>').or_else(|| comment.strip_prefix("->")).or_else(|| comment.find("-->").map(|end| &comment[end + 3..]))
+    comment.strip_prefix('>').or_else(|| comment.strip_prefix("->")).or_else(|| after_comment_end(comment))
+}
+
+/// What follows the end of the open comment `html` is in: the first `-->` or, as the HTML tokenizer has it, `--!>`.
+fn after_comment_end(html: &str) -> Option<&str> {
+    html.match_indices('>').find(|(at, _)| html[..*at].ends_with("--") || html[..*at].ends_with("--!")).map(|(at, _)| &html[at + 1..])
 }
 
 /// The byte offset of the `>` that ends the tag `html` starts with: one in a quoted attribute value does not.

@@ -457,7 +457,7 @@ fn a_markdown_hover_wraps_at_the_max_width_and_is_placed_by_its_measured_size(cx
     assert_eq!(hover.origin.map(f32::from), placed.origin, "placed by the measured size");
     assert_eq!(placed.side, HoverPosition::Above);
     let links = workbench.read_with(cx, |workbench, _| super::hover_link_hrefs(workbench.hovers.shown.as_ref().unwrap()));
-    assert_eq!(links, ["command:extension.js-debug.createDiagnostics"]);
+    assert_eq!(links, ["command:extension.js-debug.createDiagnostics".into()]);
 }
 
 /// scm.css `.history-item-hover`: a commit hover's paragraphs are 4px apart, not the 8px of other hovers, with 4px over
@@ -1038,7 +1038,7 @@ fn each_markdown_section_keeps_its_own_trust() {
     ]);
     let mut blocks = super::markdown_blocks(&markdown);
     let links: Vec<_> = super::link_spans(&mut blocks).into_iter().map(|spans| (spans[0].link_index, spans[0].link.clone())).collect();
-    assert_eq!(links, [(1, Some("https://example.com".to_owned())), (2, Some("command:git.viewCommit".to_owned()))]);
+    assert_eq!(links, [(1, Some("https://example.com".into())), (2, Some("command:git.viewCommit".into()))]);
     assert_eq!(super::markdown_value(&markdown), "[spoof](command:git.viewCommit) [site](https://example.com)\n\n[abc1234](command:git.viewCommit)");
 }
 
@@ -1055,7 +1055,7 @@ fn a_git_history_item_tooltip_keeps_its_stats_and_commands() {
     let text = crate::markdown::plain_text(&blocks);
     assert!(text.contains("Ana, 2 days ago (December 9, 2026 at 6:00 PM)") && text.contains("3 files changed,\u{a0}12 insertions(+),\u{a0}4 deletions(-)"), "{text:?}");
     let links: Vec<_> = super::link_spans(&mut blocks).into_iter().filter_map(|spans| spans[0].link.clone()).collect();
-    assert_eq!(links, ["mailto:ana@example.com", "command:git.viewCommit?%5B%5D", "https://github.com/o/r/commit/abc1234"]);
+    assert_eq!(links, ["mailto:ana@example.com", "command:git.viewCommit?%5B%5D", "https://github.com/o/r/commit/abc1234"].map(Into::into));
 }
 
 /// git's hover.ts `appendShortStats` (1.150.0): the files, then the insertions and deletions in `<span style="color:…">`,
@@ -1180,6 +1180,18 @@ fn the_columns_of_a_very_wide_table_do_not_overlap(cx: &mut TestAppContext) {
     cx.run_until_parked();
     let [last, before] = ["cell-0", "cell-1"].map(|cell| cx.debug_bounds(cell).unwrap());
     assert!(last.left() >= before.right() && before.left() > px(40_000.) && last.top() == before.top(), "{before:?} {last:?}");
+}
+
+/// A selection copies the cells in the order they are drawn in, so a row's cells come before the next row's.
+#[test]
+fn the_cells_of_a_very_wide_table_are_drawn_row_by_row() {
+    let rows: Vec<Vec<_>> = (0..2).map(|_| (0..10_010).map(|_| crate::markdown::TableCell::default()).collect()).collect();
+    let mut drawn = Vec::new();
+    crate::workbench::markdown_view::table_grid(&rows, |row, column, _| {
+        drawn.push((row, column));
+        gpui::div()
+    });
+    assert!(drawn.len() == 20_020 && drawn.is_sorted());
 }
 
 /// scmHistory.ts' reference labels (`toHistoryItemHoverContent`, Dark Modern): each a rounded box in its colors with

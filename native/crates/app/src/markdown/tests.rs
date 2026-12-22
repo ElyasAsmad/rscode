@@ -344,6 +344,11 @@ fn only_a_real_end_tag_ends_a_forbidden_element() {
         "<div><svg><![CDATA[ a\n\n<p></svg> ]]>secret</svg>ok</p>",
         "<div><!-- a\n\nhidden\n\n<p>hidden --> ok</p>",
         "<div><svg a=\"\n\nsecret\n\n<p></svg>ok</p>",
+        // `--!>` ends a comment too, here, in a skipped element and over a blank line.
+        "<div><!-- hidden --!>ok</div>",
+        "<div><!-- hidden ---!>ok<!-- hidden --></div>",
+        "<div><template><!-- </template> --!>secret</template>ok</div>",
+        "<div><!-- a\n\nhidden\n\n<p>hidden --!>ok</p>",
         // The `/` of an unquoted attribute value does not close the element.
         "<div><svg a=b/>secret</svg>ok</div>",
         "<div><svg a=/>secret</svg>ok</div>",
@@ -353,6 +358,21 @@ fn only_a_real_end_tag_ends_a_forbidden_element() {
         let parsed = html(source);
         assert_eq!(parsed.iter().map(|block| paragraph(block).text.as_str()).collect::<Vec<_>>(), ["ok"], "{source}");
     }
+}
+
+/// A comment that `--!>` ends hides nothing after it.
+#[test]
+fn text_after_an_incorrectly_closed_comment_shows() {
+    let text = crate::markdown::plain_text(&html("<!-- note --!> Visible\n\nafter"));
+    assert!(text.contains("Visible") && text.contains("after") && !text.contains("note"), "{text:?}");
+}
+
+/// The texts of one link share its target: a long one is not copied for each of them.
+#[test]
+fn the_spans_of_a_link_share_its_target() {
+    let parsed = html("<p><a href=\"https://x.dev\">a<b>b</b>c</a></p>");
+    let links: Vec<_> = paragraph(&parsed[0]).spans.iter().filter_map(|span| span.link.as_ref()).collect();
+    assert!(links.len() == 3 && links.iter().all(|link| std::rc::Rc::ptr_eq(link, links[0])), "{links:?}");
 }
 
 /// `<br>` breaks the line of a tight item's text, which has no paragraph around it.
