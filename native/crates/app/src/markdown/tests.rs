@@ -233,3 +233,68 @@ fn forbidden_contents_render_nothing() {
     assert_eq!(paragraph(&parsed[0]).text, "abc");
     assert_eq!(table(&html("<table><thead><tr><th>h</th></tr></thead></table>")[0]), [vec![("h", true, None)]]);
 }
+
+/// An HTML table left open in a quote or a list item ends with it, in it (rscode#1437 review).
+#[test]
+fn an_unclosed_html_table_in_a_quote_or_item_ends_with_it() {
+    for source in ["> <table><tr><td>x\n\nafter", "- <table><tr><td>x\n\nafter"] {
+        let parsed = html(source);
+        let inner = match &parsed[0] {
+            Block::Quote(blocks) => blocks.as_slice(),
+            Block::List { items, .. } => items[0].as_slice(),
+            other => panic!("not a quote or a list: {other:?}"),
+        };
+        assert_eq!(table(&inner[0]), [vec![("x", false, None)]], "{source}");
+        assert_eq!(paragraph(&parsed[1]).text, "after", "{source}");
+    }
+    let parsed = html("> <table>\n\nafter");
+    let Block::Quote(blocks) = &parsed[0] else { panic!("not a quote: {:?}", parsed[0]) };
+    assert_eq!(table(&blocks[0]), Vec::<Vec<_>>::new());
+    assert_eq!(paragraph(&parsed[1]).text, "after");
+}
+
+/// A `>` in a quoted attribute value does not end the tag.
+#[test]
+fn a_quoted_attribute_value_may_hold_a_greater_than_sign() {
+    let parsed = html("<div title=\"1 > 0\">ok <a href='https://x.dev/?q=a>b'>x</a></div>");
+    let inline = paragraph(&parsed[0]);
+    assert_eq!(inline.text, "ok x");
+    assert_eq!(inline.spans.last().and_then(|span| span.link.as_deref()), Some("https://x.dev/?q=a>b"));
+}
+
+/// A forbidden element goes with all of its contents: the elements of its name nested in it, and the blocks up to its
+/// end tag.
+#[test]
+fn a_forbidden_element_goes_with_its_nested_elements_and_blocks() {
+    assert_eq!(paragraph(&html("<div>a<template><template>x</template>hidden</template>b</div>")[0]).text, "ab");
+    let parsed = html("<template>\n\nhidden *text*\n\n- item\n\n</template>\n\nafter");
+    assert_eq!(parsed.len(), 1, "{parsed:?}");
+    assert_eq!(paragraph(&parsed[0]).text, "after");
+    // A raw text element ends at its first end tag; inline in a paragraph it goes too.
+    assert_eq!(paragraph(&html("<div>a<script><script>x</script>b</div>")[0]).text, "ab");
+    assert_eq!(paragraph(&html("a <script>x</script>b")[0]).text, "a b");
+}
+
+/// The browser opens a `<b>` an HTML block leaves open again in the next paragraph, until its end tag; a markdown
+/// emphasis ends its own style, not the HTML one.
+#[test]
+fn an_html_style_left_open_goes_on_into_the_next_block() {
+    let parsed = html("<div><b>x</div>\n\nbold *it*</b> plain");
+    fn bold(inline: &Inline) -> Vec<(&str, bool, bool)> {
+        inline.spans.iter().map(|span| (&inline.text[span.range.clone()], span.bold, span.italic)).collect()
+    }
+    assert_eq!(bold(paragraph(&parsed[0])), [("x", true, false)]);
+    assert_eq!(bold(paragraph(&parsed[1])), [("bold ", true, false), ("it", true, true), (" plain", false, false)]);
+}
+
+/// A block in a cell starts its own line in it.
+#[test]
+fn a_block_in_a_cell_starts_a_line() {
+    assert_eq!(table(&html("<table><tr><td>a <div>b</div> c</td><td><p>d</p></td></tr></table>")[0]), [vec![("a\nb\nc", false, None), ("d", false, None)]]);
+}
+
+/// Every named character reference of the HTML standard decodes, and an unknown one stays as written.
+#[test]
+fn named_character_references_decode() {
+    assert_eq!(table(&html("<table><tr><td>&euro; &reg; &trade; &amp; &notanentity;</td></tr></table>")[0]), [vec![("€ ® ™ & &notanentity;", false, None)]]);
+}

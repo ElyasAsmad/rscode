@@ -404,13 +404,12 @@ impl Workbench {
 /// column.
 pub(super) fn table_grid(rows: &[Vec<TableCell>], mut cell: impl FnMut(usize, usize, &TableCell) -> Div) -> Div {
     let columns = rows.iter().map(Vec::len).max().unwrap_or(0).max(1);
-    let mut grid = div().grid().grid_cols_max_content(columns as u16).gap(px(2.));
+    let mut grid = div().grid().grid_cols_max_content(columns.min(u16::MAX as usize) as u16).gap(px(2.));
+    // Each cell at its own row and column: a short row leaves its missing cells empty without an element for each.
+    let line = |index: usize| (index + 1).min(i16::MAX as usize) as i16;
     for (row_index, row) in rows.iter().enumerate() {
-        for column in 0..columns {
-            grid = grid.child(match row.get(column) {
-                Some(content) => cell(row_index, column, content).p(px(1.)),
-                None => div(),
-            });
+        for (column, content) in row.iter().enumerate() {
+            grid = grid.child(cell(row_index, column, content).p(px(1.)).row_start(line(row_index)).col_start(line(column)));
         }
     }
     grid

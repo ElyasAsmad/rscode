@@ -166,7 +166,7 @@ fn parse_blocks(markdown: &MarkdownString, label_images: bool) -> Vec<Block> {
         Some((end, _)) => format!("{}…", &markdown.value[..end]),
         None => markdown.value.to_owned(),
     };
-    let mut builder = Builder { markdown, stack: vec![Container::Root(Vec::new())], styles: Vec::new(), html_spans: Vec::new(), html_span_count: 0, links: 0, image_alt: None, label_images, html_block: None };
+    let mut builder = Builder { markdown, stack: vec![Container::Root(Vec::new())], styles: Vec::new(), html_spans: Vec::new(), html_span_count: 0, links: 0, image_alt: None, label_images, html_block: None, skip: None };
     for event in Parser::new_ext(&value, Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES) {
         builder.event(event);
     }
@@ -215,6 +215,17 @@ struct Builder<'a, 'b> {
     label_images: bool,
     /// The raw text of the HTML block being parsed, with `supportHtml`.
     html_block: Option<String>,
+    /// The element DOMPurify drops with its contents that is open, while the parser skips to its end.
+    skip: Option<Skip>,
+}
+
+/// An open element of `FORBID_CONTENTS`: its name, the elements of the same name open in it (none in a raw text element,
+/// which ends at its first end tag), and the stack depth where it opened, below which a block that ends is kept.
+struct Skip {
+    name: &'static str,
+    nested: usize,
+    raw: bool,
+    depth: usize,
 }
 
 impl Builder<'_, '_> {
@@ -287,7 +298,11 @@ impl Builder<'_, '_> {
 
     fn end(&mut self, tag: TagEnd) {
         match tag {
-            TagEnd::Strong | TagEnd::Emphasis | TagEnd::Strikethrough | TagEnd::Link => drop(self.styles.pop()),
+            // The innermost style of its kind: an HTML element left open in it stays open after it.
+            TagEnd::Strong => self.close_style(|style| matches!(style, Style::Bold)),
+            TagEnd::Emphasis => self.close_style(|style| matches!(style, Style::Italic)),
+            TagEnd::Strikethrough => self.close_style(|style| matches!(style, Style::Strike)),
+            TagEnd::Link => self.close_style(|style| matches!(style, Style::Link(..))),
             TagEnd::HtmlBlock => {
                 if let Some(html) = self.html_block.take() {
                     self.html_block(&html);
@@ -305,6 +320,8 @@ impl Builder<'_, '_> {
                 }
             }
             TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::CodeBlock | TagEnd::List(_) | TagEnd::Item | TagEnd::BlockQuote(_) => {
+                // An HTML table left open in this quote or item ends with it.
+                self.close_open_tables();
                 // The browser closes the spans a block leaves open at its end.
                 self.html_spans.clear();
                 let block = match self.stack.pop().expect("an open container") {
@@ -319,6 +336,9 @@ impl Builder<'_, '_> {
                     Container::List { start, items } => Block::List { start, items },
                     Container::Quote(blocks) => Block::Quote(blocks),
                     Container::Item(blocks) => {
+                        if self.skipping() {
+                            return;
+                        }
                         if let Some(Container::List { items, .. }) = self.stack.last_mut() {
                             items.push(blocks);
                         }
@@ -357,7 +377,31 @@ impl Builder<'_, '_> {
         }
     }
 
+    /// Removes the innermost open style that `matches`.
+    fn close_style(&mut self, matches: impl Fn(&Style) -> bool) {
+        if let Some(index) = self.styles.iter().rposition(matches) {
+            self.styles.remove(index);
+        }
+    }
+
+    /// Whether a block that ends now opened inside a skipped element, and goes with it. A block that opened before the
+    /// element is kept, and the blocks after it in its parent are skipped.
+    fn skipping(&mut self) -> bool {
+        let depth = self.stack.len();
+        match &mut self.skip {
+            Some(skip) => {
+                let skipped = depth >= skip.depth;
+                skip.depth = skip.depth.min(depth);
+                skipped
+            }
+            None => false,
+        }
+    }
+
     fn push_block(&mut self, block: Block) {
+        if self.skipping() {
+            return;
+        }
         match self.stack.last_mut().expect("the root") {
             Container::Root(blocks) | Container::Item(blocks) | Container::Quote(blocks) => blocks.push(block),
             // Markdown between an HTML block's `<td>` and `</td>`: its text goes on in the cell, a line below the text
@@ -385,6 +429,9 @@ impl Builder<'_, '_> {
 
     /// Text of a tight list item has no paragraph around it, so it opens one.
     fn text(&mut self, text: &str, code: bool) {
+        if self.skip.is_some() {
+            return;
+        }
         if let Some(alt) = &mut self.image_alt {
             return alt.push_str(text);
         }
@@ -472,6 +519,20 @@ impl Builder<'_, '_> {
     /// An inline HTML tag: a `<span>` opens or closes a style when `renderer.html` keeps it (`supportHtml`, or a
     /// trusted string and its `^(<span[^>]+>)|(<\/\s*span>)$`), any other tag renders nothing.
     fn inline_html(&mut self, html: &str) {
+        if self.skip.is_some() {
+            self.skip_html(html);
+            return;
+        }
+        if self.markdown.support_html && html.starts_with('<') && html.ends_with('>') {
+            if self.start_skip(html) {
+                return;
+            }
+            // The elements `sanitizeRenderedMarkdown` keeps in a paragraph, as in an HTML block.
+            let name = html[1..].trim_start_matches('/').split(|char: char| char.is_ascii_whitespace() || char == '/' || char == '>').next().unwrap_or_default().to_ascii_lowercase();
+            if matches!(name.as_str(), "b" | "strong" | "i" | "em" | "s" | "del" | "strike" | "a" | "br") {
+                return self.html_tag(html);
+            }
+        }
         let span_only = || (html.starts_with("<span") && !html.starts_with("<span>")) || html == "</span>";
         let kept = self.markdown.support_html || (self.markdown.is_trusted() && span_only());
         match kept.then(|| html_span_tag(html)).flatten() {
@@ -490,23 +551,23 @@ impl Builder<'_, '_> {
     /// text; runs of white space collapse to one space, as the browser lays the text out.
     fn html_block(&mut self, html: &str) {
         let depth = self.stack.len();
-        let styles = self.styles.len();
         let mut rest = html;
         while !rest.is_empty() {
+            if self.skip.is_some() {
+                rest = self.skip_html(rest);
+                continue;
+            }
             if let Some(comment) = rest.strip_prefix("<!--") {
                 rest = comment.find("-->").map_or("", |end| &comment[end + 3..]);
                 continue;
             }
             let is_tag = rest.starts_with('<') && rest[1..].starts_with(|char: char| char.is_ascii_alphabetic() || char == '/' || char == '!' || char == '?');
-            if is_tag && let Some(end) = rest.find('>') {
+            if is_tag && let Some(end) = tag_end(rest) {
                 let tag = &rest[..=end];
                 rest = &rest[end + 1..];
-                // DOMPurify's `FORBID_CONTENTS`: these elements go with their text.
-                if let Some(name) = forbidden_contents(tag) {
-                    rest = find_ignore_ascii_case(rest, &format!("</{name}")).map_or("", |close| rest[close..].find('>').map_or("", |end| &rest[close + end + 1..]));
-                    continue;
+                if !self.start_skip(tag) {
+                    self.html_tag(tag);
                 }
-                self.html_tag(tag);
                 continue;
             }
             // The first character is text even when it is a `<` that opens no tag.
@@ -516,12 +577,59 @@ impl Builder<'_, '_> {
             rest = &rest[end..];
         }
         // marked hands the browser its whole output in one parse, so a table goes on across a blank line into the next
-        // block (`close_open_tables` ends it); the inline elements and the text the block leaves open end with it.
+        // block (`close_open_tables` ends it), and so do the `<b>`, `<i>`, `<s>` and `<a>` it leaves open, which the
+        // browser opens again in the next paragraph until their end tag; the text and the spans end with the block.
         while self.stack.len() > depth && matches!(self.stack.last(), Some(Container::Paragraph(_))) {
             self.close_html_container();
         }
-        self.styles.truncate(styles);
         self.html_spans.clear();
+    }
+
+    /// DOMPurify's `FORBID_CONTENTS`: a start tag of one of these elements skips it with its contents, through the
+    /// following blocks until its end tag.
+    fn start_skip(&mut self, tag: &str) -> bool {
+        let Some(name) = forbidden_contents(tag) else { return false };
+        // `<svg/>` and `<math/>` are foreign elements, which a `/>` closes.
+        if matches!(name, "svg" | "math") && tag.ends_with("/>") {
+            return true;
+        }
+        let raw = matches!(name, "iframe" | "noembed" | "noframes" | "plaintext" | "script" | "style" | "title" | "xmp");
+        self.skip = Some(Skip { name, nested: 0, raw, depth: self.stack.len() });
+        true
+    }
+
+    /// Skips `html` up to the end tag of the open skipped element, and returns the rest: none when it does not end in it.
+    fn skip_html<'h>(&mut self, html: &'h str) -> &'h str {
+        let Some(Skip { name, raw, .. }) = self.skip else { return html };
+        // `<plaintext>` has no end tag: the rest of the document is its text.
+        if name == "plaintext" {
+            return "";
+        }
+        let mut rest = html;
+        while let Some(at) = rest.find('<') {
+            let after = &rest[at + 1..];
+            let (closing, after) = match after.strip_prefix('/') {
+                Some(after) => (true, after),
+                None => (false, after),
+            };
+            let named = after.len() > name.len() && after.as_bytes()[..name.len()].eq_ignore_ascii_case(name.as_bytes()) && after[name.len()..].starts_with(|char: char| char.is_ascii_whitespace() || char == '>' || char == '/');
+            let Some(end) = named.then(|| tag_end(after)).flatten() else {
+                rest = &rest[at + 1..];
+                continue;
+            };
+            rest = &after[end + 1..];
+            let Some(skip) = &mut self.skip else { return rest };
+            match (closing, skip.nested) {
+                (true, 0) => {
+                    self.skip = None;
+                    return rest;
+                }
+                (true, _) => skip.nested -= 1,
+                (false, _) if !raw => skip.nested += 1,
+                (false, _) => {}
+            }
+        }
+        ""
     }
 
     /// Closes the HTML table parts a block before left open: at the end of the markdown, and before a markdown block
@@ -605,7 +713,16 @@ impl Builder<'_, '_> {
                 }
             }
             ("th" | "td", true) => self.close_html_until(|container| matches!(container, Container::Cell { .. })),
-            ("p" | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote" | "pre" | "ul" | "ol" | "li" | "dl" | "dt" | "dd" | "hr" | "details" | "figure", _) => self.close_html_paragraph(),
+            ("p" | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote" | "pre" | "ul" | "ol" | "li" | "dl" | "dt" | "dd" | "hr" | "details" | "figure", _) => match self.stack.last_mut() {
+                // A block in a cell lays its text out on lines of its own.
+                Some(Container::Cell { cell, .. }) => {
+                    trim_end(&mut cell.inline);
+                    if !cell.inline.text.is_empty() && !cell.inline.text.ends_with('\n') {
+                        self.append("\n", false);
+                    }
+                }
+                _ => self.close_html_paragraph(),
+            },
             _ => {}
         }
     }
@@ -713,14 +830,28 @@ fn forbidden_contents(tag: &str) -> Option<&'static str> {
     FORBIDDEN.into_iter().find(|forbidden| name.eq_ignore_ascii_case(forbidden))
 }
 
-/// The byte offset of the first `needle` in `haystack`, ASCII case ignored.
-fn find_ignore_ascii_case(haystack: &str, needle: &str) -> Option<usize> {
-    haystack.as_bytes().windows(needle.len()).position(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
+/// The byte offset of the `>` that ends the tag `html` starts with: one in a quoted attribute value does not.
+fn tag_end(html: &str) -> Option<usize> {
+    let mut quote = None;
+    let mut after_equals = false;
+    for (at, byte) in html.bytes().enumerate() {
+        match (quote, byte) {
+            (Some(open), _) if byte == open => quote = None,
+            (Some(_), _) => {}
+            (None, b'>') => return Some(at),
+            (None, b'"' | b'\'') if after_equals => quote = Some(byte),
+            _ => {}
+        }
+        if quote.is_none() && !byte.is_ascii_whitespace() {
+            after_equals = byte == b'=';
+        }
+    }
+    None
 }
 
-/// `inline` without the spaces at its end, which the browser does not draw at the end of a line.
+/// `inline` without the spaces and line breaks at its end, which the browser does not draw at the end of a block.
 fn trim_end(inline: &mut Inline) {
-    let len = inline.text.trim_end_matches(' ').len();
+    let len = inline.text.trim_end_matches([' ', '\n']).len();
     if len == inline.text.len() {
         return;
     }
@@ -734,8 +865,8 @@ fn trim_end(inline: &mut Inline) {
     }
 }
 
-/// The text of `html` with its character references decoded, as the HTML parser reads them: the named ones the
-/// markdown HTML of extensions uses, and numeric ones; any other `&` stays as written.
+/// The text of `html` with its character references decoded, as the HTML parser reads them: named and numeric ones
+/// that end in `;`; any other `&` stays as written.
 fn decode_entities(html: &str) -> std::borrow::Cow<'_, str> {
     if !html.contains('&') {
         return std::borrow::Cow::Borrowed(html);
@@ -747,36 +878,25 @@ fn decode_entities(html: &str) -> std::borrow::Cow<'_, str> {
         rest = &rest[at..];
         let reference = rest[1..].find(';').filter(|end| *end <= 32).map(|end| &rest[1..1 + end]);
         let decoded = reference.and_then(|reference| match reference {
-            "nbsp" => Some('\u{a0}'),
-            "amp" => Some('&'),
-            "lt" => Some('<'),
-            "gt" => Some('>'),
-            "quot" => Some('"'),
-            "apos" => Some('\''),
-            "middot" => Some('\u{b7}'),
-            "bull" => Some('\u{2022}'),
-            "hellip" => Some('\u{2026}'),
-            "ndash" => Some('\u{2013}'),
-            "mdash" => Some('\u{2014}'),
-            "times" => Some('\u{d7}'),
-            "copy" => Some('\u{a9}'),
-            "rarr" => Some('\u{2192}'),
-            "larr" => Some('\u{2190}'),
-            "uarr" => Some('\u{2191}'),
-            "darr" => Some('\u{2193}'),
-            "check" => Some('\u{2713}'),
+            "nbsp" => Some('\u{a0}'.into()),
+            "amp" => Some('&'.into()),
+            "lt" => Some('<'.into()),
+            "gt" => Some('>'.into()),
+            "quot" => Some('"'.into()),
+            "apos" => Some('\''.into()),
+            named if !named.starts_with('#') => named_reference(named),
             numeric => {
                 let number = numeric.strip_prefix('#')?;
                 let code = match number.strip_prefix(['x', 'X']) {
                     Some(hex) => u32::from_str_radix(hex, 16).ok()?,
                     None => number.parse().ok()?,
                 };
-                Some(char::from_u32(code).filter(|char| *char != '\0').unwrap_or('\u{fffd}'))
+                Some(char::from_u32(code).filter(|char| *char != '\0').unwrap_or('\u{fffd}').into())
             }
         });
         match (reference, decoded) {
-            (Some(reference), Some(char)) => {
-                text.push(char);
+            (Some(reference), Some(decoded)) => {
+                text.push_str(&decoded);
                 rest = &rest[reference.len() + 2..];
             }
             _ => {
@@ -787,6 +907,21 @@ fn decode_entities(html: &str) -> std::borrow::Cow<'_, str> {
     }
     text.push_str(rest);
     std::borrow::Cow::Owned(text)
+}
+
+/// A named character reference of the HTML standard, from the table of all of them that CommonMark reads too.
+fn named_reference(name: &str) -> Option<String> {
+    if name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let source = format!("&{name};");
+    let mut text = String::new();
+    for event in Parser::new(&source) {
+        if let Event::Text(part) = event {
+            text.push_str(&part);
+        }
+    }
+    (text != source).then_some(text)
 }
 
 /// The first `$(name)` or `$(name~modifier)` of `text`: the text before it, the codicon id, the rest.
