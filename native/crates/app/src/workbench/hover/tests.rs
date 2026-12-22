@@ -1147,6 +1147,26 @@ fn each_line_of_a_table_cell_takes_its_alignment(cx: &mut TestAppContext) {
     assert!(right[0].0 > right[1].0, "{right:?}");
 }
 
+struct LongTable(Vec<Vec<crate::markdown::TableCell>>);
+
+impl gpui::Render for LongTable {
+    fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+        use gpui::{InteractiveElement, Styled};
+        let last = self.0.len() - 1;
+        crate::workbench::markdown_view::table_grid(&self.0, move |row, _, _| gpui::div().h(px(1.)).debug_selector(move || if row + 1 >= last { format!("row-{}", last - row) } else { String::new() }))
+    }
+}
+
+/// More rows than a grid has lines stay below one another.
+#[gpui::test]
+fn the_rows_of_a_very_long_table_do_not_overlap(cx: &mut TestAppContext) {
+    let rows = (0..10_010).map(|_| vec![crate::markdown::TableCell::default()]).collect();
+    let (_, cx) = cx.add_window_view(|_, _| LongTable(rows));
+    cx.run_until_parked();
+    let [last, before] = ["row-0", "row-1"].map(|row| cx.debug_bounds(row).unwrap());
+    assert!(last.top() >= before.bottom() && before.top() > px(40_000.), "{before:?} {last:?}");
+}
+
 /// scmHistory.ts' reference labels (`toHistoryItemHoverContent`, Dark Modern): each a rounded box in its colors with
 /// its icon at scm.css' size, the boxes 4px apart on one line (`.history-item-hover-references > p`).
 #[gpui::test]

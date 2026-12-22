@@ -189,8 +189,8 @@ enum Container {
     Table { rows: Vec<Vec<TableCell>>, alignments: Vec<Alignment> },
     Row { cells: Vec<TableCell>, header: bool },
     /// A cell, with the number of styles open outside it, which no end tag in it closes while its own close at its end,
-    /// and the HTML tables open in it, whose text is laid out in it (`nested_table_tag`).
-    Cell { cell: TableCell, styles: usize, tables: usize },
+    /// and the HTML tables open in it, whose text is laid out in it (`nested_table_tag`), each with its open cell.
+    Cell { cell: TableCell, styles: usize, tables: Vec<Option<NestedCell>> },
 }
 
 #[derive(Clone)]
@@ -220,14 +220,56 @@ struct Builder<'a, 'b> {
     skip: Option<Skip>,
 }
 
-/// An open element of `FORBID_CONTENTS`: its name, the elements of the same name open in it, the raw text element open
-/// (itself or one in it), whose text holds no tags up to its first end tag, and the stack depth where it opened, below
-/// which a block that ends is kept.
+/// An open cell of a table in a cell: the styles open and the `<span>`s opened before it.
+#[derive(Clone, Copy)]
+struct NestedCell {
+    styles: usize,
+    spans: usize,
+}
+
+/// An open element of `FORBID_CONTENTS`: the elements open from it on that decide where it ends, the raw text element
+/// open (itself or one in it), whose text holds no tags up to its first end tag, and the stack depth where it opened,
+/// below which a block that ends is kept.
 struct Skip {
-    name: &'static str,
-    nested: usize,
+    open: Vec<SkippedElement>,
     raw: Option<&'static str>,
     depth: usize,
+}
+
+struct SkippedElement {
+    name: &'static str,
+    kind: SkippedKind,
+    /// Its tags follow the rules of foreign content: no raw text elements, and a `/>` ends an element.
+    foreign: bool,
+}
+
+enum SkippedKind {
+    Html,
+    Foreign,
+    /// An SVG or MathML element that holds HTML, with the number of HTML elements open in it.
+    Integration(usize),
+}
+
+impl Skip {
+    /// The index in `open` of the element an end tag `name` ends. One of a foreign element ends it from any element in
+    /// it but an HTML one, one of an HTML element does not reach out of an integration point, and `</template>` always
+    /// ends the innermost template.
+    fn ended_by(&self, name: &str) -> Option<usize> {
+        let template = name.eq_ignore_ascii_case("template");
+        let mut in_integration = false;
+        for (index, element) in self.open.iter().enumerate().rev() {
+            let html = matches!(element.kind, SkippedKind::Html);
+            let blocked = !(template && html) && (matches!(element.kind, SkippedKind::Integration(1..)) || html && in_integration);
+            if !blocked && name.eq_ignore_ascii_case(element.name) {
+                return Some(index);
+            }
+            if !template && (blocked || html) {
+                return None;
+            }
+            in_integration |= matches!(element.kind, SkippedKind::Integration(_));
+        }
+        None
+    }
 }
 
 impl Builder<'_, '_> {
@@ -291,7 +333,7 @@ impl Builder<'_, '_> {
                     Some(Alignment::Right) => Some(CellAlign::Right),
                     _ => None,
                 };
-                Container::Cell { cell: TableCell { header, align, ..TableCell::default() }, styles: self.styles.len(), tables: 0 }
+                Container::Cell { cell: TableCell { header, align, ..TableCell::default() }, styles: self.styles.len(), tables: Vec::new() }
             }
             _ => return,
         };
@@ -379,10 +421,21 @@ impl Builder<'_, '_> {
         }
     }
 
+    /// Opens the style of an HTML element, up to the depth the browser nests elements to (Blink's
+    /// `kMaximumHTMLParserDOMTreeDepth`): each text reads all the open ones.
+    fn open_style(&mut self, style: Style) {
+        if self.styles.len() < 512 {
+            self.styles.push(style);
+        }
+    }
+
     /// Removes the innermost open style that `matches`. A cell is a marker in the browser's list of active formatting
     /// elements: an end tag in it does not reach the elements open outside.
     fn close_style(&mut self, matches: impl Fn(&Style) -> bool) {
-        let outside = self.stack.iter().rev().find_map(|container| if let Container::Cell { styles, .. } = container { Some(*styles) } else { None }).unwrap_or(0);
+        let outside = match self.stack.iter().rev().find(|container| matches!(container, Container::Cell { .. })) {
+            Some(Container::Cell { styles, tables, .. }) => tables.iter().rev().flatten().next().map_or(*styles, |cell| cell.styles),
+            _ => 0,
+        };
         if let Some(index) = self.styles[outside..].iter().rposition(matches) {
             self.styles.remove(outside + index);
         }
@@ -547,7 +600,14 @@ impl Builder<'_, '_> {
                 self.html_span_count += 1;
                 self.html_spans.push((self.html_span_count, style));
             }
-            Some(HtmlTag::Close) => drop(self.html_spans.pop()),
+            Some(HtmlTag::Close) => {
+                // As in `close_style`, not a span open outside the cell.
+                let outside = match self.stack.last() {
+                    Some(Container::Cell { tables, .. }) => tables.iter().rev().flatten().next().map_or(0, |cell| cell.spans),
+                    _ => 0,
+                };
+                self.html_spans.pop_if(|(number, _)| *number > outside);
+            }
             None => {}
         }
     }
@@ -567,7 +627,9 @@ impl Builder<'_, '_> {
                 rest = after;
                 continue;
             }
-            if starts_tag(rest) && let Some(end) = tag_end(rest) {
+            if starts_tag(rest) {
+                // The HTML parser drops a tag the text ends in.
+                let Some(end) = tag_end(rest) else { break };
                 let tag = &rest[..=end];
                 rest = &rest[end + 1..];
                 if !self.start_skip(tag) {
@@ -593,8 +655,9 @@ impl Builder<'_, '_> {
     /// following blocks until its end tag.
     fn start_skip(&mut self, tag: &str) -> bool {
         let Some(name) = forbidden_contents(tag) else { return false };
-        if !closes_itself(name, tag) {
-            self.skip = Some(Skip { name, nested: 0, raw: raw_text_element(tag), depth: self.stack.len() });
+        let foreign = matches!(name, "svg" | "math");
+        if !(foreign && is_self_closing(tag)) {
+            self.skip = Some(Skip { open: vec![SkippedElement { name, kind: if foreign { SkippedKind::Foreign } else { SkippedKind::Html }, foreign }], raw: raw_text_element(tag), depth: self.stack.len() });
         }
         true
     }
@@ -620,17 +683,40 @@ impl Builder<'_, '_> {
             let tag = &rest[..=end];
             rest = &rest[end + 1..];
             if let Some(name) = tag.strip_prefix("</") {
-                skip.raw = None;
-                if is_tag_name(name, skip.name) {
-                    match skip.nested.checked_sub(1) {
-                        Some(nested) => skip.nested = nested,
-                        None => self.skip = None,
-                    }
+                // The end tag of a raw text element in the skipped one ends only that.
+                if skip.raw.take().is_some_and(|raw| raw != skip.open[0].name) {
+                    continue;
                 }
-            } else if !closes_itself(skip.name, tag) {
+                let name = name.split(|char: char| char.is_ascii_whitespace() || matches!(char, '>' | '/')).next().unwrap_or_default();
+                if let Some(index) = skip.ended_by(name) {
+                    skip.open.truncate(index);
+                } else if let Some(SkippedElement { kind: SkippedKind::Integration(html), .. }) = skip.open.last_mut() {
+                    *html = html.saturating_sub(1);
+                }
+                if skip.open.is_empty() {
+                    self.skip = None;
+                }
+                continue;
+            }
+            let in_foreign = skip.open.last().is_some_and(|element| element.foreign);
+            let root = ["svg", "math"].into_iter().find(|name| is_tag_name(&tag[1..], name));
+            if (in_foreign || root.is_some()) && is_self_closing(tag) {
+                continue;
+            }
+            let integration = ["annotation-xml", "desc", "foreignobject", "mi", "mn", "mo", "ms", "mtext", "title"].into_iter().find(|name| in_foreign && is_tag_name(&tag[1..], name));
+            if let Some(name) = root {
+                skip.open.push(SkippedElement { name, kind: SkippedKind::Foreign, foreign: true });
+            } else if let Some(name) = integration {
+                // MathML's `<annotation-xml>` holds HTML only when its `encoding` says so.
+                let html = name != "annotation-xml" || html_attribute(&tag[1 + name.len()..tag.len() - 1], "encoding").is_some_and(|encoding| encoding.eq_ignore_ascii_case("text/html") || encoding.eq_ignore_ascii_case("application/xhtml+xml"));
+                skip.open.push(SkippedElement { name, kind: if html { SkippedKind::Integration(0) } else { SkippedKind::Foreign }, foreign: !html });
+            } else if let Some(name) = [skip.open[0].name, "template"].into_iter().find(|name| is_tag_name(&tag[1..], name)) {
+                skip.open.push(SkippedElement { name, kind: if in_foreign { SkippedKind::Foreign } else { SkippedKind::Html }, foreign: in_foreign });
+            } else if !in_foreign {
                 skip.raw = raw_text_element(tag);
-                if is_tag_name(&tag[1..], skip.name) {
-                    skip.nested += 1;
+                const VOID: [&str; 13] = ["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"];
+                if skip.raw.is_none() && !VOID.into_iter().any(|name| is_tag_name(&tag[1..], name)) && let Some(SkippedElement { kind: SkippedKind::Integration(html), .. }) = skip.open.last_mut() {
+                    *html += 1;
                 }
             }
         }
@@ -662,7 +748,7 @@ impl Builder<'_, '_> {
         };
         if let Some(style) = style {
             if !closing {
-                return self.styles.push(style);
+                return self.open_style(style);
             }
             return self.close_style(|open| std::mem::discriminant(open) == std::mem::discriminant(&style));
         }
@@ -674,7 +760,7 @@ impl Builder<'_, '_> {
             ("a", false) => {
                 self.links += 1;
                 let link = html_attribute(attributes, "href").and_then(|href| self.allowed_link(&decode_entities(href)));
-                self.styles.push(Style::Link(link, self.links));
+                self.open_style(Style::Link(link, self.links));
             }
             ("a", true) => self.close_style(|style| matches!(style, Style::Link(..))),
             ("br", _) => {
@@ -709,7 +795,7 @@ impl Builder<'_, '_> {
                         Some("right") => Some(CellAlign::Right),
                         _ => None,
                     };
-                    self.stack.push(Container::Cell { cell: TableCell { header: name == "th", align, ..TableCell::default() }, styles: self.styles.len(), tables: 0 });
+                    self.stack.push(Container::Cell { cell: TableCell { header: name == "th", align, ..TableCell::default() }, styles: self.styles.len(), tables: Vec::new() });
                 }
             }
             ("th" | "td", true) => self.close_html_until(|container| matches!(container, Container::Cell { .. })),
@@ -726,19 +812,28 @@ impl Builder<'_, '_> {
     /// a table. Written there at once, since a table per level would copy the innermost text once for each of them.
     fn nested_table_tag(&mut self, name: &str, closing: bool) -> bool {
         let Some(Container::Cell { tables, .. }) = self.stack.last_mut() else { return false };
-        match (name, closing) {
-            ("table", false) => *tables += 1,
-            _ if *tables == 0 => return false,
-            ("table", true) => *tables -= 1,
-            ("tr", _) => {}
-            ("th" | "td", false) => {
-                self.separate_in_cell("\t");
+        match name {
+            "table" if !closing => {
+                tables.push(None);
+                self.separate_in_cell("\n");
                 return true;
             }
-            ("th" | "td", true) => return true,
+            "table" | "tr" | "th" | "td" => {}
             _ => return false,
         }
-        self.separate_in_cell("\n");
+        // Each of these ends the open cell of the innermost table, and the cell the elements left open in it.
+        let Some(open) = tables.last_mut() else { return false };
+        if let Some(cell) = open.take() {
+            self.styles.truncate(cell.styles);
+            self.html_spans.retain(|(number, _)| *number <= cell.spans);
+        }
+        match (name, closing) {
+            ("th" | "td", true) => return true,
+            ("th" | "td", false) => *open = Some(NestedCell { styles: self.styles.len(), spans: self.html_span_count }),
+            ("table", _) => drop(tables.pop()),
+            _ => {}
+        }
+        self.separate_in_cell(if matches!(name, "th" | "td") { "\t" } else { "\n" });
         true
     }
 
@@ -865,9 +960,9 @@ fn raw_text_element(tag: &str) -> Option<&'static str> {
     ["iframe", "noembed", "noframes", "plaintext", "script", "style", "textarea", "title", "xmp"].into_iter().find(|name| is_tag_name(&tag[1..], name))
 }
 
-/// Whether a `/>` ends `tag`'s element: it does for `<svg>`, `<math>` and the elements in them.
-fn closes_itself(name: &str, tag: &str) -> bool {
-    matches!(name, "svg" | "math") && tag.ends_with("/>")
+/// Whether `tag` ends in a `/>` whose `/` is not part of an unquoted attribute value.
+fn is_self_closing(tag: &str) -> bool {
+    scan_tag(tag).is_some_and(|(_, self_closing)| self_closing)
 }
 
 /// Whether `html` starts with a tag, a declaration or a processing instruction, not with a `<` of the text.
@@ -884,19 +979,46 @@ fn after_comment(html: &str) -> Option<&str> {
 
 /// The byte offset of the `>` that ends the tag `html` starts with: one in a quoted attribute value does not.
 fn tag_end(html: &str) -> Option<usize> {
-    let mut quote = None;
-    let mut after_equals = false;
-    for (at, byte) in html.bytes().enumerate() {
-        match (quote, byte) {
-            (Some(open), _) if byte == open => quote = None,
-            (Some(_), _) => {}
-            (None, b'>') => return Some(at),
-            (None, b'"' | b'\'') if after_equals => quote = Some(byte),
-            _ => {}
-        }
-        if quote.is_none() && !byte.is_ascii_whitespace() {
-            after_equals = byte == b'=';
-        }
+    scan_tag(html).map(|(end, _)| end)
+}
+
+/// `tag_end`, and whether the tag is self-closing: the states of the HTML standard's tokenizer from "tag name" on.
+fn scan_tag(html: &str) -> Option<(usize, bool)> {
+    #[derive(Clone, Copy)]
+    enum State {
+        TagName,
+        BeforeName,
+        Name,
+        AfterName,
+        BeforeValue,
+        Unquoted,
+        Quoted(u8),
+    }
+    let name = if html.starts_with("</") { 2 } else { 1 };
+    // A declaration, a processing instruction or an end tag without a name is a comment up to the first `>`.
+    if !html[name..].starts_with(|char: char| char.is_ascii_alphabetic()) {
+        return html.find('>').map(|end| (end, false));
+    }
+    let mut state = State::TagName;
+    let mut self_closing = false;
+    for (at, byte) in html.bytes().enumerate().skip(name) {
+        let space = byte.is_ascii_whitespace();
+        state = match (state, byte) {
+            (State::Quoted(quote), _) if byte == quote => State::BeforeName,
+            (State::Quoted(_), _) => state,
+            (_, b'>') => return Some((at, self_closing)),
+            (State::BeforeValue, b'"' | b'\'') => State::Quoted(byte),
+            (State::BeforeValue, _) if !space => State::Unquoted,
+            (State::Unquoted, _) if space => State::BeforeName,
+            (State::BeforeValue | State::Unquoted, _) => state,
+            (_, b'/') => State::BeforeName,
+            (State::Name | State::AfterName, b'=') => State::BeforeValue,
+            (State::TagName, _) if space => State::BeforeName,
+            (State::Name, _) if space => State::AfterName,
+            (State::BeforeName | State::AfterName, _) if !space => State::Name,
+            _ => state,
+        };
+        self_closing = byte == b'/' && matches!(state, State::BeforeName);
     }
     None
 }
@@ -931,7 +1053,7 @@ fn decode_entities(html: &str) -> std::borrow::Cow<'_, str> {
     while let Some(at) = rest.find('&') {
         text.push_str(&rest[..at]);
         rest = &rest[at..];
-        let reference = rest[1..].find(';').filter(|end| *end <= 32).map(|end| &rest[1..1 + end]);
+        let reference = rest.bytes().skip(1).take(33).position(|byte| byte == b';').map(|end| &rest[1..1 + end]);
         let decoded = reference.and_then(|reference| match reference {
             "nbsp" => Some('\u{a0}'.into()),
             "amp" => Some('&'.into()),

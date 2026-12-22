@@ -328,8 +328,22 @@ fn only_a_real_end_tag_ends_a_forbidden_element() {
         "<div><template>a < b</template>ok</div>",
         "<div><svg><svg/>secret</svg>ok</div>",
         "<div><script><!-- </script>ok</div>",
+        // In SVG `<title>` is no raw text element, in the HTML of its `<foreignObject>` it is one.
+        "<div><svg><title>x</svg>ok</div>",
+        "<div><template><svg><title>x</svg>secret</template>ok</div>",
+        "<div><svg><foreignObject><title></foreignObject></svg></title>secret</foreignObject></svg>ok</div>",
+        "<div><svg><foreignObject><section></svg>secret</section></foreignObject></svg>ok</div>",
+        "<div><template><svg><template></template>secret</svg></template>ok</div>",
+        "<div><svg><style/>secret</svg>ok</div>",
+        "<div><noscript><template></noscript>secret</template></noscript>ok</div>",
+        // The `/` of an unquoted attribute value does not close the element.
+        "<div><svg a=b/>secret</svg>ok</div>",
+        "<div><svg a=/>secret</svg>ok</div>",
+        "<div><svg a=\"b\"/>ok</div>",
+        "<div><svg a=b />ok</div>",
     ] {
-        assert_eq!(paragraph(&html(source)[0]).text, "ok", "{source}");
+        let parsed = html(source);
+        assert_eq!(parsed.iter().map(|block| paragraph(block).text.as_str()).collect::<Vec<_>>(), ["ok"], "{source}");
     }
 }
 
@@ -352,12 +366,29 @@ fn a_nested_table_is_text_in_the_outer_cell() {
     assert_eq!(rows[0][0].inline.text.len(), 50_000);
 }
 
+/// A cell of a nested table closes the elements it leaves open, at its end tag and where the next cell, row or the
+/// table's end implies it, and does not close the ones outside.
+#[test]
+fn a_nested_cell_closes_its_own_elements() {
+    for (open, close) in [("", ""), ("", "</td>"), ("<b>", "")] {
+        let parsed = html(&format!("<table><tr><td>{open}before<table><tr><td></b><i><a href=\"https://x.dev\"><span style=\"color:#fff;\">x{close}<td>y</span></b>z</tr></table>after</td></tr></table>"));
+        let Block::Table(rows) = &parsed[0] else { panic!("not a table: {parsed:?}") };
+        let inline = &rows[0][0].inline;
+        assert_eq!(inline.text, "before\nx\tyz\nafter");
+        for (text, own) in [("before", false), ("x", true), ("y", false), ("z", false), ("after", false)] {
+            let at = inline.text.find(text).unwrap();
+            let span = inline.spans.iter().find(|span| span.range.contains(&at)).unwrap();
+            assert_eq!((span.bold, span.italic, span.link.is_some(), span.html.color.is_some()), (!open.is_empty(), own, own, own), "{open}{close} {text}");
+        }
+    }
+}
+
 /// Any order of tags and markdown parses without a panic: the containers of both stay balanced.
 #[test]
 fn mixed_html_and_markdown_never_panics() {
-    const PARTS: [&str; 44] = [
+    const PARTS: [&str; 48] = [
         "<table>", "</table>", "<tr>", "</tr>", "<td>", "</td>", "<th align=\"right\">", "</th>", "<div>", "</div>", "<p>", "</p>", "<br>", "<b>", "</b>", "<i>", "</i>", "<a href=\"https://x.dev\">", "</a>", "<span style=\"color:#fff;\">", "</span>",
-        "<template>", "</template>", "<script>", "</script>", "<svg/>", "<!--", "-->", "\n", "\n\n", "\n\n", "\n\n", "\n\n> ", "\n\n- ", "\n- ", "  \n  ", "\n\n# ", "\n\n| a | b |\n|---|---|\n| ", " | ", "**", "*", "`", "é", "x",
+        "<template>", "</template>", "<script>", "</script>", "<svg/>", "<svg>", "</svg>", "<title>", "&", "<!--", "-->", "\n", "\n\n", "\n\n", "\n\n", "\n\n> ", "\n\n- ", "\n- ", "  \n  ", "\n\n# ", "\n\n| a | b |\n|---|---|\n| ", " | ", "**", "*", "`", "é", "x",
     ];
     let mut state = 1u32;
     for _ in 0..20_000 {
