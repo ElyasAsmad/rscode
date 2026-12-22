@@ -1,8 +1,8 @@
 //! markdownRenderer.ts `renderMarkdown` up to the DOM: an `IMarkdownString` parsed (pulldown-cmark in place of
 //! marked) into the blocks and styled text the views draw.
 
-use std::rc::Rc;
 use std::ops::Range;
+use std::sync::Arc;
 
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use serde_json::Value;
@@ -46,6 +46,8 @@ pub struct Inline {
     pub spans: Vec<Span>,
     /// The byte offset in `text` each icon sits at, and its codicon id.
     pub icons: Vec<(usize, String)>,
+    /// The icons inside a link: the index in `icons` and the link as a span with an empty range, as an icon has no text.
+    pub icon_links: Vec<(usize, Span)>,
     /// The paragraph is a `history-item-hover-references` section's (scmHistory.ts `toHistoryItemHoverContent`): its
     /// labels as flex items 4px apart, their codicons at scm.css' sizes. The hover sets it, the parse never does.
     pub labels: bool,
@@ -58,8 +60,8 @@ pub struct Span {
     pub italic: bool,
     pub strike: bool,
     pub code: bool,
-    /// The link target, kept only where `isLinkAllowed` lets it through; the spans of one link share it.
-    pub link: Option<Rc<str>>,
+    /// The link target, kept only where `isLinkAllowed` lets it through. The spans and icons of a link share it.
+    pub link: Option<Arc<str>>,
     /// Which `<a>` of the markdown the span belongs to, counted from 1; 0 outside links.
     pub link_index: usize,
     /// The link has the keyboard focus (`a:focus`); the workbench hover sets it, parsing never does.
@@ -208,7 +210,7 @@ struct OpenStyles {
     bold: usize,
     italic: usize,
     strike: usize,
-    link: Option<(Option<Rc<str>>, usize)>,
+    link: Option<(Option<Arc<str>>, usize)>,
 }
 
 /// What is open outside a cell: its end tags do not reach these, and its end leaves only these open.
@@ -505,6 +507,8 @@ impl Builder<'_, '_> {
                 let offset = target.text.len();
                 target.text.push_str(&inline.text);
                 target.spans.extend(inline.spans.into_iter().map(|span| Span { range: span.range.start + offset..span.range.end + offset, bold: span.bold || cell.header, ..span }));
+                let icons = target.icons.len();
+                target.icon_links.extend(inline.icon_links.into_iter().map(|(icon, span)| (icon + icons, Span { range: span.range.start + offset..span.range.end + offset, ..span })));
                 target.icons.extend(inline.icons.into_iter().map(|(at, icon)| (at + offset, icon)));
             }
             _ => {}
@@ -544,6 +548,8 @@ impl Builder<'_, '_> {
             let offset = last.text.len();
             last.text.push_str(&inline.text);
             last.spans.extend(inline.spans.into_iter().map(|span| Span { range: span.range.start + offset..span.range.end + offset, ..span }));
+            let icons = last.icons.len();
+            last.icon_links.extend(inline.icon_links.into_iter().map(|(icon, span)| (icon + icons, Span { range: span.range.start + offset..span.range.end + offset, ..span })));
             last.icons.extend(inline.icons.into_iter().map(|(at, icon)| (at + offset, icon)));
             return;
         }
@@ -585,6 +591,10 @@ impl Builder<'_, '_> {
                 inline.spans.push(Span { range: start..inline.text.len(), ..span.clone() });
             }
             if let Some(icon) = icon {
+                if span.link.is_some() {
+                    let at = inline.text.len();
+                    inline.icon_links.push((inline.icons.len(), Span { range: at..at, link: span.link.clone(), link_index: span.link_index, ..Span::default() }));
+                }
                 inline.icons.push((inline.text.len(), icon.to_owned()));
             }
             rest = after;
@@ -999,7 +1009,7 @@ impl Builder<'_, '_> {
 
     /// The link checks of `renderMarkdown`: `data:` and `javascript:` links, and `command:` links the string does not
     /// trust, drop to their text.
-    fn allowed_link(&self, href: &str) -> Option<Rc<str>> {
+    fn allowed_link(&self, href: &str) -> Option<Arc<str>> {
         let lower = href.to_ascii_lowercase();
         if href.is_empty() || lower.starts_with("data:") || lower.contains("javascript:") {
             return None;
@@ -1116,6 +1126,9 @@ fn trim_end(inline: &mut Inline) {
     }
     for (at, _) in inline.icons.iter_mut().rev().take_while(|(at, _)| *at > len) {
         *at = len;
+    }
+    for (_, span) in inline.icon_links.iter_mut().rev().take_while(|(_, span)| span.range.start > len) {
+        span.range = len..len;
     }
 }
 
