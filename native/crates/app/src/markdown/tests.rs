@@ -443,6 +443,19 @@ fn a_table_outside_the_cells_of_a_table_ends_it() {
     assert_eq!(parsed.iter().map(table).collect::<Vec<_>>(), [[vec![("a", false, None)]], [vec![("b", false, None)]]]);
 }
 
+/// An end tag ends only an element of its own name, though `<b>` and `<strong>` look the same; markdown's emphasis is
+/// `<strong>`, `<em>` and `<del>`.
+#[test]
+fn an_end_tag_closes_only_its_own_element() {
+    for (open, close) in [("b", "strong"), ("strong", "b"), ("i", "em"), ("em", "i"), ("s", "del"), ("del", "s")] {
+        let parsed = html(&format!("<div><{open}>x</{close}>y</{open}>z</div>"));
+        let styled: Vec<_> = paragraph(&parsed[0]).spans.iter().map(|span| span.bold || span.italic || span.strike).collect();
+        assert_eq!(styled, [true, true, false], "<{open}> </{close}>");
+    }
+    let parsed = html("<div><b>x\n\n**y** z");
+    assert!(parsed.len() == 2 && parsed.iter().flat_map(|block| &paragraph(block).spans).all(|span| span.bold), "{parsed:?}");
+}
+
 /// However deep the styles are, an end tag closes one of them, and `<a>` does not nest.
 #[test]
 fn deep_styles_close_one_at_a_time() {

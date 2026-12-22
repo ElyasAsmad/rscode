@@ -196,21 +196,24 @@ enum Container {
     Cell { cell: TableCell, outside: Vec<Outside>, tables: Vec<bool> },
 }
 
-enum Style {
-    Bold,
-    Italic,
-    Strike,
-    Link,
-}
+/// The elements that style their text: two bold, two italic and three struck through. marked writes `**` as `<strong>`,
+/// `*` as `<em>` and `~~` as `<del>`.
+const STYLE_TAGS: [&str; 7] = ["b", "strong", "i", "em", "s", "del", "strike"];
 
 /// The open styles as a text reads them, so that neither a text nor an end tag looks through the elements: how many of
-/// each are open, and the link with its number. `<a>` does not nest, a second one ends the first.
+/// each of `STYLE_TAGS` are open, as an end tag ends only an element of its own name, and the link with its number. `<a>` does not nest, a second one ends the first.
 #[derive(Clone, Default)]
 struct OpenStyles {
-    bold: usize,
-    italic: usize,
-    strike: usize,
+    tags: [usize; STYLE_TAGS.len()],
     link: Option<(Option<Arc<str>>, usize)>,
+}
+
+impl OpenStyles {
+    /// Whether a text is bold, italic and struck through.
+    fn flags(&self) -> (bool, bool, bool) {
+        let [b, strong, i, em, s, del, strike] = self.tags;
+        (b + strong > 0, i + em > 0, s + del + strike > 0)
+    }
 }
 
 /// What is open outside a cell: its end tags do not reach these, and its end leaves only these open.
@@ -334,9 +337,9 @@ impl Builder<'_, '_> {
             Tag::List(start) => Container::List { start, items: Vec::new() },
             Tag::Item => Container::Item(Vec::new()),
             Tag::BlockQuote(_) => Container::Quote(Vec::new()),
-            Tag::Strong => return self.styles.bold += 1,
-            Tag::Emphasis => return self.styles.italic += 1,
-            Tag::Strikethrough => return self.styles.strike += 1,
+            Tag::Strong => return self.style_tag("strong", false),
+            Tag::Emphasis => return self.style_tag("em", false),
+            Tag::Strikethrough => return self.style_tag("del", false),
             Tag::Image { .. } if self.label_images => return self.image_alt = Some(String::new()),
             Tag::Link { dest_url, .. } => {
                 self.links += 1;
@@ -367,10 +370,10 @@ impl Builder<'_, '_> {
     fn end(&mut self, tag: TagEnd) {
         match tag {
             // The innermost style of its kind: an HTML element left open in it stays open after it.
-            TagEnd::Strong => self.close_style(Style::Bold),
-            TagEnd::Emphasis => self.close_style(Style::Italic),
-            TagEnd::Strikethrough => self.close_style(Style::Strike),
-            TagEnd::Link => self.close_style(Style::Link),
+            TagEnd::Strong => self.style_tag("strong", true),
+            TagEnd::Emphasis => self.style_tag("em", true),
+            TagEnd::Strikethrough => self.style_tag("del", true),
+            TagEnd::Link => self.close_link(),
             TagEnd::HtmlBlock => {
                 if let Some(html) = self.html_block.take() {
                     self.html_block(&html);
@@ -451,23 +454,26 @@ impl Builder<'_, '_> {
         Outside { styles: self.styles.clone(), spans: self.html_span_count }
     }
 
-    /// Closes the innermost open style of a kind. A cell is a marker in the browser's list of active formatting elements:
-    /// an end tag in it does not reach the elements open outside.
-    fn close_style(&mut self, style: Style) {
-        let none = OpenStyles::default();
-        let outside = match self.stack.iter().rev().find(|container| matches!(container, Container::Cell { .. })) {
-            Some(Container::Cell { outside, .. }) => outside.last().map_or(&none, |outside| &outside.styles),
-            _ => &none,
-        };
-        let (open, outside) = match style {
-            Style::Bold => (&mut self.styles.bold, outside.bold),
-            Style::Italic => (&mut self.styles.italic, outside.italic),
-            Style::Strike => (&mut self.styles.strike, outside.strike),
-            Style::Link => return self.styles.link.clone_from(&outside.link),
-        };
-        if *open > outside {
-            *open -= 1;
+    /// Opens or closes one of `STYLE_TAGS`. A cell is a marker in the browser's list of active formatting elements: an end
+    /// tag in it does not reach the elements open outside.
+    fn style_tag(&mut self, name: &str, closing: bool) {
+        let Some(tag) = STYLE_TAGS.iter().position(|tag| *tag == name) else { return };
+        if !closing {
+            self.styles.tags[tag] += 1;
+        } else if self.styles.tags[tag] > self.outside_styles().map_or(0, |outside| outside.tags[tag]) {
+            self.styles.tags[tag] -= 1;
         }
+    }
+
+    /// The end of a link, which does not reach one open outside the cell either.
+    fn close_link(&mut self) {
+        self.styles.link = self.outside_styles().and_then(|outside| outside.link.clone());
+    }
+
+    /// The styles open outside the innermost open cell, `None` outside a cell.
+    fn outside_styles(&self) -> Option<&OpenStyles> {
+        let outside = self.stack.iter().rev().find_map(|container| if let Container::Cell { outside, .. } = container { Some(outside) } else { None })?;
+        outside.last().map(|outside| &outside.styles)
     }
 
     /// Whether a block that ends now opened inside a skipped element, and goes with it. A block that opened before the
@@ -557,7 +563,8 @@ impl Builder<'_, '_> {
     }
 
     fn append(&mut self, text: &str, code: bool) {
-        let mut span = Span { code, bold: self.styles.bold > 0, italic: self.styles.italic > 0, strike: self.styles.strike > 0, ..Span::default() };
+        let (bold, italic, strike) = self.styles.flags();
+        let mut span = Span { code, bold, italic, strike, ..Span::default() };
         if let Some((link, index)) = &self.styles.link {
             (span.link, span.link_index) = (link.clone(), *index);
         }
@@ -633,7 +640,7 @@ impl Builder<'_, '_> {
                 self.html_spans.push(OpenSpan { number: self.html_span_count, style, color, background });
             }
             Some(HtmlTag::Close) => {
-                // As in `close_style`, not a span open outside the cell.
+                // As in `style_tag`, not a span open outside the cell.
                 let outside = match self.stack.last() {
                     Some(Container::Cell { outside, tables, .. }) if !tables.is_empty() => outside.last().map_or(0, |outside| outside.spans),
                     _ => 0,
@@ -806,23 +813,8 @@ impl Builder<'_, '_> {
         let name_end = tag.find(|char: char| char.is_ascii_whitespace() || char == '/').unwrap_or(tag.len());
         let name = tag[..name_end].to_ascii_lowercase();
         let attributes = &tag[name_end..];
-        let style = match name.as_str() {
-            "b" | "strong" => Some(Style::Bold),
-            "i" | "em" => Some(Style::Italic),
-            "s" | "del" | "strike" => Some(Style::Strike),
-            _ => None,
-        };
-        if let Some(style) = style {
-            if !closing {
-                match style {
-                    Style::Bold => self.styles.bold += 1,
-                    Style::Italic => self.styles.italic += 1,
-                    Style::Strike => self.styles.strike += 1,
-                    Style::Link => {}
-                }
-                return;
-            }
-            return self.close_style(style);
+        if STYLE_TAGS.contains(&name.as_str()) {
+            return self.style_tag(&name, closing);
         }
         if self.nested_table_tag(&name, closing) {
             return;
@@ -834,7 +826,7 @@ impl Builder<'_, '_> {
                 let link = html_attribute(attributes, "href").and_then(|href| self.allowed_link(&decode_entities(href)));
                 self.styles.link = Some((link, self.links));
             }
-            ("a", true) => self.close_style(Style::Link),
+            ("a", true) => self.close_link(),
             ("br", _) => {
                 match self.stack.last() {
                     Some(Container::Table { .. } | Container::Row { .. }) => return,
