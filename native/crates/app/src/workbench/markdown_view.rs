@@ -113,17 +113,7 @@ impl Workbench {
     /// The browser's table, which hoverWidget.css leaves unstyled: columns as wide as their widest cell, cells 2px
     /// apart (`border-spacing: 2px`) with 1px of padding, `th` bold and centered, `align` placing a cell's text.
     fn markdown_table(&self, id: &str, rows: &[Vec<TableCell>], style: MarkdownStyle, cx: &mut Context<Self>) -> Div {
-        table_grid(rows, |row, column, cell| {
-            let align = cell.align.or(cell.header.then_some(CellAlign::Center));
-            let content = self.markdown_inline(&format!("{id}-{row}-{column}"), &cell.inline, style, cx);
-            let cell = div().flex().items_center().child(content);
-            match align {
-                Some(CellAlign::Center) => cell.justify_center(),
-                Some(CellAlign::Right) => cell.justify_end(),
-                Some(CellAlign::Left) | None => cell,
-            }
-        })
-        .line_height(px(style.line_height))
+        table_grid(rows, |row, column, cell| div().child(self.markdown_inline(&format!("{id}-{row}-{column}"), &cell.inline, style, cx))).line_height(px(style.line_height))
     }
 
     /// `tokenizeToString` of the code in the language its alias names, else the model's, in the editor's font
@@ -400,8 +390,8 @@ impl Workbench {
 }
 
 /// The browser's default table: columns as wide as their widest cell, cells 2px apart (`border-spacing: 2px`) with 1px
-/// of padding, an empty box where a row has fewer cells than the widest. `cell` draws one cell's content from its row and
-/// column.
+/// of padding, nothing where a row has fewer cells than the widest, each line of a cell's text at its `align` (`th`
+/// centered without one). `cell` draws one cell's content from its row and column.
 pub(super) fn table_grid(rows: &[Vec<TableCell>], mut cell: impl FnMut(usize, usize, &TableCell) -> Div) -> Div {
     let columns = rows.iter().map(Vec::len).max().unwrap_or(0).max(1);
     let mut grid = div().grid().grid_cols_max_content(columns.min(u16::MAX as usize) as u16).gap(px(2.));
@@ -409,7 +399,13 @@ pub(super) fn table_grid(rows: &[Vec<TableCell>], mut cell: impl FnMut(usize, us
     let line = |index: usize| (index + 1).min(i16::MAX as usize) as i16;
     for (row_index, row) in rows.iter().enumerate() {
         for (column, content) in row.iter().enumerate() {
-            grid = grid.child(cell(row_index, column, content).p(px(1.)).row_start(line(row_index)).col_start(line(column)));
+            let cell = cell(row_index, column, content).flex().items_center().p(px(1.)).row_start(line(row_index)).col_start(line(column));
+            // The box of the text in the cell, then the lines in that box.
+            grid = grid.child(match content.align.or(content.header.then_some(CellAlign::Center)) {
+                Some(CellAlign::Center) => cell.justify_center().text_center(),
+                Some(CellAlign::Right) => cell.justify_end().text_right(),
+                Some(CellAlign::Left) | None => cell,
+            });
         }
     }
     grid

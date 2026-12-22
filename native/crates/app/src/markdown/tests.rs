@@ -298,3 +298,76 @@ fn a_block_in_a_cell_starts_a_line() {
 fn named_character_references_decode() {
     assert_eq!(table(&html("<table><tr><td>&euro; &reg; &trade; &amp; &notanentity;</td></tr></table>")[0]), [vec![("€ ® ™ & &notanentity;", false, None)]]);
 }
+
+/// An end tag in a cell does not reach the elements open outside its table, and the cell closes all of its own.
+#[test]
+fn a_cell_closes_its_own_styles_only() {
+    let parsed = html("<div><b>outside<table><tr><td></b><i>x</td><td>y</td></tr></table>after</div>");
+    let Block::Table(rows) = &parsed[1] else { panic!("not a table: {parsed:?}") };
+    let styles = |inline: &Inline| (inline.spans[0].bold, inline.spans[0].italic);
+    assert_eq!([styles(&rows[0][0].inline), styles(&rows[0][1].inline), styles(paragraph(&parsed[2]))], [(true, true), (true, false), (true, false)]);
+}
+
+/// Text after a table that an earlier HTML block opened is a paragraph that ends with its own block.
+#[test]
+fn text_after_a_carried_over_table_is_its_own_paragraph() {
+    let parsed = html("<table><tr><td>x\n\n</td></tr></table>tail\n\nafter");
+    assert_eq!(table(&parsed[0]), [vec![("x", false, None)]]);
+    assert_eq!(parsed[1..].iter().map(|block| paragraph(block).text.as_str()).collect::<Vec<_>>(), ["tail", "after"]);
+}
+
+/// Tag-like text in a comment, a quoted attribute value or a raw text element does not end a forbidden element, and a
+/// self-closing foreign element opens nothing.
+#[test]
+fn only_a_real_end_tag_ends_a_forbidden_element() {
+    for source in [
+        "<div><template><!-- </template> -->secret</template>ok</div>",
+        "<template><i title=\"</template>\">secret</template>ok",
+        "<div><template><i title=\"</template>\">secret</template>ok</div>",
+        "<div><template><script>\"</template>\"</script>secret</template>ok</div>",
+        "<div><template>a < b</template>ok</div>",
+        "<div><svg><svg/>secret</svg>ok</div>",
+        "<div><script><!-- </script>ok</div>",
+    ] {
+        assert_eq!(paragraph(&html(source)[0]).text, "ok", "{source}");
+    }
+}
+
+/// `<br>` breaks the line of a tight item's text, which has no paragraph around it.
+#[test]
+fn a_br_in_a_tight_list_item_breaks_its_line() {
+    let parsed = html("- a<br>b\n- c\n\nafter");
+    let Block::List { items, .. } = &parsed[0] else { panic!("not a list: {parsed:?}") };
+    assert_eq!(items.iter().map(|item| paragraph(&item[0]).text.as_str()).collect::<Vec<_>>(), ["a\nb", "c"]);
+    assert_eq!(paragraph(&parsed[1]).text, "after");
+}
+
+/// A nested table's text lies in the outer cell, a line per row; its depth does not multiply the work.
+#[test]
+fn a_nested_table_is_text_in_the_outer_cell() {
+    assert_eq!(table(&html("<table><tr><td>a<table><tr><td>b</td><td>c</td></tr><tr><td>d</td></tr></table>e</td><td>f</td></tr></table>")[0]), [vec![("a\nb\tc\nd\ne", false, None), ("f", false, None)]]);
+    let deep = format!("{}{}", "<table><td>".repeat(4_000), "x".repeat(50_000));
+    let parsed = html(&deep);
+    let Block::Table(rows) = &parsed[0] else { panic!("not a table") };
+    assert_eq!(rows[0][0].inline.text.len(), 50_000);
+}
+
+/// Any order of tags and markdown parses without a panic: the containers of both stay balanced.
+#[test]
+fn mixed_html_and_markdown_never_panics() {
+    const PARTS: [&str; 44] = [
+        "<table>", "</table>", "<tr>", "</tr>", "<td>", "</td>", "<th align=\"right\">", "</th>", "<div>", "</div>", "<p>", "</p>", "<br>", "<b>", "</b>", "<i>", "</i>", "<a href=\"https://x.dev\">", "</a>", "<span style=\"color:#fff;\">", "</span>",
+        "<template>", "</template>", "<script>", "</script>", "<svg/>", "<!--", "-->", "\n", "\n\n", "\n\n", "\n\n", "\n\n> ", "\n\n- ", "\n- ", "  \n  ", "\n\n# ", "\n\n| a | b |\n|---|---|\n| ", " | ", "**", "*", "`", "é", "x",
+    ];
+    let mut state = 1u32;
+    for _ in 0..20_000 {
+        let mut source = String::new();
+        for _ in 0..12 {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            source.push_str(PARTS[(state >> 16) as usize % PARTS.len()]);
+        }
+        if std::panic::catch_unwind(|| html(&source)).is_err() {
+            panic!("{source:?}");
+        }
+    }
+}

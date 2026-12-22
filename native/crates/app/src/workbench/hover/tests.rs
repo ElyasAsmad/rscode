@@ -1133,6 +1133,20 @@ impl gpui::Render for HoverMarkdown {
     }
 }
 
+/// A cell's `align` places each line of its text, not only the box around them.
+#[gpui::test]
+fn each_line_of_a_table_cell_takes_its_alignment(cx: &mut TestAppContext) {
+    let (workbench, cx) = open_workbench("hover-table-align", cx);
+    let markdown = serde_json::json!([{ "value": "<table><tr><td align=\"right\"><s>a<br>longer</s></td></tr></table>", "supportHtml": true }]);
+    let (_, cx) = cx.add_window_view(|_, _| HoverMarkdown(workbench.clone(), markdown));
+    cx.run_until_parked();
+    // The strikethroughs show where each line is painted: "a", then "longer".
+    let right: Vec<_> = cx.update(|window, _| window.painted_underlines().iter().map(|line| (line.bounds.origin.x.0, line.bounds.size.width.0)).collect());
+    assert_eq!(right.len(), 2, "{right:?}");
+    assert!((right[0].0 + right[0].1 - right[1].0 - right[1].1).abs() <= 1., "{right:?}");
+    assert!(right[0].0 > right[1].0, "{right:?}");
+}
+
 /// scmHistory.ts' reference labels (`toHistoryItemHoverContent`, Dark Modern): each a rounded box in its colors with
 /// its icon at scm.css' size, the boxes 4px apart on one line (`.history-item-hover-references > p`).
 #[gpui::test]

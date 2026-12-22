@@ -188,8 +188,9 @@ enum Container {
     /// The rows so far and, of a GFM table, each column's alignment.
     Table { rows: Vec<Vec<TableCell>>, alignments: Vec<Alignment> },
     Row { cells: Vec<TableCell>, header: bool },
-    /// A cell, with the number of styles open outside it: the parser closes the ones opened in it at its end.
-    Cell { cell: TableCell, styles: usize },
+    /// A cell, with the number of styles open outside it, which no end tag in it closes while its own close at its end,
+    /// and the HTML tables open in it, whose text is laid out in it (`nested_table_tag`).
+    Cell { cell: TableCell, styles: usize, tables: usize },
 }
 
 #[derive(Clone)]
@@ -219,12 +220,13 @@ struct Builder<'a, 'b> {
     skip: Option<Skip>,
 }
 
-/// An open element of `FORBID_CONTENTS`: its name, the elements of the same name open in it (none in a raw text element,
-/// which ends at its first end tag), and the stack depth where it opened, below which a block that ends is kept.
+/// An open element of `FORBID_CONTENTS`: its name, the elements of the same name open in it, the raw text element open
+/// (itself or one in it), whose text holds no tags up to its first end tag, and the stack depth where it opened, below
+/// which a block that ends is kept.
 struct Skip {
     name: &'static str,
     nested: usize,
-    raw: bool,
+    raw: Option<&'static str>,
     depth: usize,
 }
 
@@ -289,7 +291,7 @@ impl Builder<'_, '_> {
                     Some(Alignment::Right) => Some(CellAlign::Right),
                     _ => None,
                 };
-                Container::Cell { cell: TableCell { header, align, ..TableCell::default() }, styles: self.styles.len() }
+                Container::Cell { cell: TableCell { header, align, ..TableCell::default() }, styles: self.styles.len(), tables: 0 }
             }
             _ => return,
         };
@@ -356,7 +358,7 @@ impl Builder<'_, '_> {
     /// Closes the cell, row or table on top of the stack into its parent.
     fn close_table_part(&mut self) {
         match self.stack.pop() {
-            Some(Container::Cell { mut cell, styles }) => {
+            Some(Container::Cell { mut cell, styles, .. }) => {
                 // The browser closes the elements a cell leaves open at its end.
                 self.styles.truncate(styles);
                 self.html_spans.clear();
@@ -377,10 +379,12 @@ impl Builder<'_, '_> {
         }
     }
 
-    /// Removes the innermost open style that `matches`.
+    /// Removes the innermost open style that `matches`. A cell is a marker in the browser's list of active formatting
+    /// elements: an end tag in it does not reach the elements open outside.
     fn close_style(&mut self, matches: impl Fn(&Style) -> bool) {
-        if let Some(index) = self.styles.iter().rposition(matches) {
-            self.styles.remove(index);
+        let outside = self.stack.iter().rev().find_map(|container| if let Container::Cell { styles, .. } = container { Some(*styles) } else { None }).unwrap_or(0);
+        if let Some(index) = self.styles[outside..].iter().rposition(matches) {
+            self.styles.remove(outside + index);
         }
     }
 
@@ -415,7 +419,7 @@ impl Builder<'_, '_> {
                     }
                 };
                 let target = &mut cell.inline;
-                if !target.text.is_empty() && !inline.text.is_empty() {
+                if !target.text.is_empty() && !target.text.ends_with('\n') && !inline.text.is_empty() {
                     target.text.push('\n');
                 }
                 let offset = target.text.len();
@@ -529,7 +533,10 @@ impl Builder<'_, '_> {
             }
             // The elements `sanitizeRenderedMarkdown` keeps in a paragraph, as in an HTML block.
             let name = html[1..].trim_start_matches('/').split(|char: char| char.is_ascii_whitespace() || char == '/' || char == '>').next().unwrap_or_default().to_ascii_lowercase();
-            if matches!(name.as_str(), "b" | "strong" | "i" | "em" | "s" | "del" | "strike" | "a" | "br") {
+            if name == "br" {
+                return self.text("\n", false);
+            }
+            if matches!(name.as_str(), "b" | "strong" | "i" | "em" | "s" | "del" | "strike" | "a") {
                 return self.html_tag(html);
             }
         }
@@ -550,19 +557,17 @@ impl Builder<'_, '_> {
     /// `<br>` a line break; `<p>`, `<div>` and the other blocks a new paragraph. Other tags render nothing and keep their
     /// text; runs of white space collapse to one space, as the browser lays the text out.
     fn html_block(&mut self, html: &str) {
-        let depth = self.stack.len();
         let mut rest = html;
         while !rest.is_empty() {
             if self.skip.is_some() {
                 rest = self.skip_html(rest);
                 continue;
             }
-            if let Some(comment) = rest.strip_prefix("<!--") {
-                rest = comment.find("-->").map_or("", |end| &comment[end + 3..]);
+            if let Some(after) = after_comment(rest) {
+                rest = after;
                 continue;
             }
-            let is_tag = rest.starts_with('<') && rest[1..].starts_with(|char: char| char.is_ascii_alphabetic() || char == '/' || char == '!' || char == '?');
-            if is_tag && let Some(end) = tag_end(rest) {
+            if starts_tag(rest) && let Some(end) = tag_end(rest) {
                 let tag = &rest[..=end];
                 rest = &rest[end + 1..];
                 if !self.start_skip(tag) {
@@ -578,10 +583,9 @@ impl Builder<'_, '_> {
         }
         // marked hands the browser its whole output in one parse, so a table goes on across a blank line into the next
         // block (`close_open_tables` ends it), and so do the `<b>`, `<i>`, `<s>` and `<a>` it leaves open, which the
-        // browser opens again in the next paragraph until their end tag; the text and the spans end with the block.
-        while self.stack.len() > depth && matches!(self.stack.last(), Some(Container::Paragraph(_))) {
-            self.close_html_container();
-        }
+        // browser opens again in the next paragraph until their end tag; the text and the spans end with the block. An
+        // HTML block never starts in a paragraph, so one on top of the stack is its own.
+        self.close_html_paragraph();
         self.html_spans.clear();
     }
 
@@ -589,47 +593,48 @@ impl Builder<'_, '_> {
     /// following blocks until its end tag.
     fn start_skip(&mut self, tag: &str) -> bool {
         let Some(name) = forbidden_contents(tag) else { return false };
-        // `<svg/>` and `<math/>` are foreign elements, which a `/>` closes.
-        if matches!(name, "svg" | "math") && tag.ends_with("/>") {
-            return true;
+        if !closes_itself(name, tag) {
+            self.skip = Some(Skip { name, nested: 0, raw: raw_text_element(tag), depth: self.stack.len() });
         }
-        let raw = matches!(name, "iframe" | "noembed" | "noframes" | "plaintext" | "script" | "style" | "title" | "xmp");
-        self.skip = Some(Skip { name, nested: 0, raw, depth: self.stack.len() });
         true
     }
 
     /// Skips `html` up to the end tag of the open skipped element, and returns the rest: none when it does not end in it.
     fn skip_html<'h>(&mut self, html: &'h str) -> &'h str {
-        let Some(Skip { name, raw, .. }) = self.skip else { return html };
-        // `<plaintext>` has no end tag: the rest of the document is its text.
-        if name == "plaintext" {
-            return "";
-        }
         let mut rest = html;
-        while let Some(at) = rest.find('<') {
-            let after = &rest[at + 1..];
-            let (closing, after) = match after.strip_prefix('/') {
-                Some(after) => (true, after),
-                None => (false, after),
-            };
-            let named = after.len() > name.len() && after.as_bytes()[..name.len()].eq_ignore_ascii_case(name.as_bytes()) && after[name.len()..].starts_with(|char: char| char.is_ascii_whitespace() || char == '>' || char == '/');
-            let Some(end) = named.then(|| tag_end(after)).flatten() else {
-                rest = &rest[at + 1..];
+        while let Some(skip) = &mut self.skip {
+            // `<plaintext>` has no end tag: the rest of the document is its text.
+            let Some(at) = rest.find('<').filter(|_| skip.raw != Some("plaintext")) else { return "" };
+            rest = &rest[at..];
+            if skip.raw.is_none() && let Some(after) = after_comment(rest) {
+                rest = after;
                 continue;
-            };
-            rest = &after[end + 1..];
-            let Some(skip) = &mut self.skip else { return rest };
-            match (closing, skip.nested) {
-                (true, 0) => {
-                    self.skip = None;
-                    return rest;
+            }
+            let ends_raw = skip.raw.is_some_and(|raw| rest.starts_with("</") && is_tag_name(&rest[2..], raw));
+            if !(ends_raw || skip.raw.is_none() && starts_tag(rest)) {
+                rest = &rest[1..];
+                continue;
+            }
+            // A tag without its `>` takes the rest of the text.
+            let Some(end) = tag_end(rest) else { return "" };
+            let tag = &rest[..=end];
+            rest = &rest[end + 1..];
+            if let Some(name) = tag.strip_prefix("</") {
+                skip.raw = None;
+                if is_tag_name(name, skip.name) {
+                    match skip.nested.checked_sub(1) {
+                        Some(nested) => skip.nested = nested,
+                        None => self.skip = None,
+                    }
                 }
-                (true, _) => skip.nested -= 1,
-                (false, _) if !raw => skip.nested += 1,
-                (false, _) => {}
+            } else if !closes_itself(skip.name, tag) {
+                skip.raw = raw_text_element(tag);
+                if is_tag_name(&tag[1..], skip.name) {
+                    skip.nested += 1;
+                }
             }
         }
-        ""
+        rest
     }
 
     /// Closes the HTML table parts a block before left open: at the end of the markdown, and before a markdown block
@@ -659,10 +664,9 @@ impl Builder<'_, '_> {
             if !closing {
                 return self.styles.push(style);
             }
-            let same = |open: &Style| std::mem::discriminant(open) == std::mem::discriminant(&style);
-            if let Some(index) = self.styles.iter().rposition(same) {
-                self.styles.remove(index);
-            }
+            return self.close_style(|open| std::mem::discriminant(open) == std::mem::discriminant(&style));
+        }
+        if self.nested_table_tag(&name, closing) {
             return;
         }
         match (name.as_str(), closing) {
@@ -672,11 +676,7 @@ impl Builder<'_, '_> {
                 let link = html_attribute(attributes, "href").and_then(|href| self.allowed_link(&decode_entities(href)));
                 self.styles.push(Style::Link(link, self.links));
             }
-            ("a", true) => {
-                if let Some(index) = self.styles.iter().rposition(|style| matches!(style, Style::Link(..))) {
-                    self.styles.remove(index);
-                }
-            }
+            ("a", true) => self.close_style(|style| matches!(style, Style::Link(..))),
             ("br", _) => {
                 match self.stack.last() {
                     Some(Container::Table { .. } | Container::Row { .. }) => return,
@@ -709,21 +709,46 @@ impl Builder<'_, '_> {
                         Some("right") => Some(CellAlign::Right),
                         _ => None,
                     };
-                    self.stack.push(Container::Cell { cell: TableCell { header: name == "th", align, ..TableCell::default() }, styles: self.styles.len() });
+                    self.stack.push(Container::Cell { cell: TableCell { header: name == "th", align, ..TableCell::default() }, styles: self.styles.len(), tables: 0 });
                 }
             }
             ("th" | "td", true) => self.close_html_until(|container| matches!(container, Container::Cell { .. })),
-            ("p" | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote" | "pre" | "ul" | "ol" | "li" | "dl" | "dt" | "dd" | "hr" | "details" | "figure", _) => match self.stack.last_mut() {
+            ("p" | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote" | "pre" | "ul" | "ol" | "li" | "dl" | "dt" | "dd" | "hr" | "details" | "figure", _) => match self.stack.last() {
                 // A block in a cell lays its text out on lines of its own.
-                Some(Container::Cell { cell, .. }) => {
-                    trim_end(&mut cell.inline);
-                    if !cell.inline.text.is_empty() && !cell.inline.text.ends_with('\n') {
-                        self.append("\n", false);
-                    }
-                }
+                Some(Container::Cell { .. }) => self.separate_in_cell("\n"),
                 _ => self.close_html_paragraph(),
             },
             _ => {}
+        }
+    }
+
+    /// A tag of a table in a cell: its rows are lines of the outer cell and its cells a tab apart, as `plain_text` writes
+    /// a table. Written there at once, since a table per level would copy the innermost text once for each of them.
+    fn nested_table_tag(&mut self, name: &str, closing: bool) -> bool {
+        let Some(Container::Cell { tables, .. }) = self.stack.last_mut() else { return false };
+        match (name, closing) {
+            ("table", false) => *tables += 1,
+            _ if *tables == 0 => return false,
+            ("table", true) => *tables -= 1,
+            ("tr", _) => {}
+            ("th" | "td", false) => {
+                self.separate_in_cell("\t");
+                return true;
+            }
+            ("th" | "td", true) => return true,
+            _ => return false,
+        }
+        self.separate_in_cell("\n");
+        true
+    }
+
+    /// Writes `separator` after the text of the cell on top of the stack, unless it is at the start of a line.
+    fn separate_in_cell(&mut self, separator: &str) {
+        let Some(Container::Cell { cell, .. }) = self.stack.last_mut() else { return };
+        let line_end = if cell.inline.text.ends_with('\n') { "\n" } else { "" };
+        trim_end(&mut cell.inline);
+        if !cell.inline.text.is_empty() {
+            self.append(if line_end.is_empty() { separator } else { line_end }, false);
         }
     }
 
@@ -743,7 +768,7 @@ impl Builder<'_, '_> {
         }
         let at_line_start = match self.stack.last() {
             Some(Container::Paragraph(inline)) => inline.text.is_empty() || inline.text.ends_with([' ', '\n']),
-            Some(Container::Cell { cell, .. }) => cell.inline.text.is_empty() || cell.inline.text.ends_with([' ', '\n']),
+            Some(Container::Cell { cell, .. }) => cell.inline.text.is_empty() || cell.inline.text.ends_with([' ', '\t', '\n']),
             Some(Container::Table { .. } | Container::Row { .. }) => return,
             Some(Container::Root(_) | Container::Item(_) | Container::Quote(_)) => {
                 if collapsed.trim_start_matches(' ').is_empty() {
@@ -830,6 +855,33 @@ fn forbidden_contents(tag: &str) -> Option<&'static str> {
     FORBIDDEN.into_iter().find(|forbidden| name.eq_ignore_ascii_case(forbidden))
 }
 
+/// Whether `text` starts with the tag name `name`.
+fn is_tag_name(text: &str, name: &str) -> bool {
+    text.as_bytes().get(..name.len()).is_some_and(|start| start.eq_ignore_ascii_case(name.as_bytes())) && text[name.len()..].starts_with(|char: char| char.is_ascii_whitespace() || char == '>' || char == '/')
+}
+
+/// The name of a start tag whose element the HTML parser reads as text up to its end tag.
+fn raw_text_element(tag: &str) -> Option<&'static str> {
+    ["iframe", "noembed", "noframes", "plaintext", "script", "style", "textarea", "title", "xmp"].into_iter().find(|name| is_tag_name(&tag[1..], name))
+}
+
+/// Whether a `/>` ends `tag`'s element: it does for `<svg>`, `<math>` and the elements in them.
+fn closes_itself(name: &str, tag: &str) -> bool {
+    matches!(name, "svg" | "math") && tag.ends_with("/>")
+}
+
+/// Whether `html` starts with a tag, a declaration or a processing instruction, not with a `<` of the text.
+fn starts_tag(html: &str) -> bool {
+    html.strip_prefix('<').is_some_and(|html| html.starts_with(|char: char| char.is_ascii_alphabetic() || matches!(char, '/' | '!' | '?')))
+}
+
+/// What follows the comment `html` starts with: nothing when it does not end. `<!-->` and `<!--->` are whole comments.
+fn after_comment(html: &str) -> Option<&str> {
+    let comment = html.strip_prefix("<!--")?;
+    let short = comment.strip_prefix('>').or_else(|| comment.strip_prefix("->"));
+    Some(short.unwrap_or_else(|| comment.find("-->").map_or("", |end| &comment[end + 3..])))
+}
+
 /// The byte offset of the `>` that ends the tag `html` starts with: one in a quoted attribute value does not.
 fn tag_end(html: &str) -> Option<usize> {
     let mut quote = None;
@@ -856,12 +908,15 @@ fn trim_end(inline: &mut Inline) {
         return;
     }
     inline.text.truncate(len);
-    inline.spans.retain_mut(|span| {
+    // Both are in text order, so only the last ones reach past the end.
+    while inline.spans.last().is_some_and(|span| span.range.start >= len) {
+        inline.spans.pop();
+    }
+    if let Some(span) = inline.spans.last_mut() {
         span.range.end = span.range.end.min(len);
-        span.range.start < span.range.end
-    });
-    for (at, _) in &mut inline.icons {
-        *at = (*at).min(len);
+    }
+    for (at, _) in inline.icons.iter_mut().rev().take_while(|(at, _)| *at > len) {
+        *at = len;
     }
 }
 
