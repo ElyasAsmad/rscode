@@ -486,9 +486,11 @@ fn a_deep_forbidden_element_ends_with_its_end_tags() {
         let parsed = html(&format!("<div>{}hidden{}after</div>", format!("<{name}>").repeat(2_000), format!("</{name}>").repeat(2_000)));
         assert_eq!(paragraph(&parsed[0]).text, "after", "{name}");
     }
-    // The end tag of the outermost one ends all of them, after others that end none.
-    let parsed = html(&format!("<div><template>{}hidden</x></template>after</div>", "<svg>".repeat(2_000)));
-    assert_eq!(paragraph(&parsed[0]).text, "after");
+    // The end tag of the outermost one ends all of them, after any number of others that end none.
+    for (depth, unmatched) in [(2_000, 1), (100, 9_901), (5_000, 10_000)] {
+        let parsed = html(&format!("<div><template>{}hidden{}</template>after</div>\n\nlast", "<svg>".repeat(depth), "</x>".repeat(unmatched)));
+        assert_eq!(parsed.iter().map(|block| paragraph(block).text.as_str()).collect::<Vec<_>>(), ["after", "last"], "{depth} {unmatched}");
+    }
     // One end tag too few keeps the rest hidden.
     assert_eq!(html(&format!("<div>{}{}after</div>", "<template>".repeat(600), "</template>".repeat(599))), []);
 }

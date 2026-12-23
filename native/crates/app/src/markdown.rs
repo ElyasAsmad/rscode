@@ -170,7 +170,7 @@ fn parse_blocks(markdown: &MarkdownString, label_images: bool) -> Vec<Block> {
         Some((end, _)) => format!("{}…", &markdown.value[..end]),
         None => markdown.value.to_owned(),
     };
-    let mut builder = Builder { markdown, stack: vec![Container::Root(Vec::new())], styles: OpenStyles::default(), html_spans: Vec::new(), html_span_count: 0, links: 0, image_alt: None, label_images, html_block: None, skip: None, skip_budget: 1_000_000 };
+    let mut builder = Builder { markdown, stack: vec![Container::Root(Vec::new())], styles: OpenStyles::default(), html_spans: Vec::new(), html_span_count: 0, links: 0, image_alt: None, label_images, html_block: None, skip: None };
     for event in Parser::new_ext(&value, Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES) {
         builder.event(event);
     }
@@ -251,8 +251,6 @@ struct Builder<'a, 'b> {
     html_block: Option<String>,
     /// The element DOMPurify drops with its contents that is open, while the parser skips to its end.
     skip: Option<Skip>,
-    /// The elements the end tags that end none may still look through (`Skip::ended_by`).
-    skip_budget: usize,
 }
 
 /// An open element of `FORBID_CONTENTS`: the elements open from it on that decide where it ends, the raw text element
@@ -261,6 +259,8 @@ struct Builder<'a, 'b> {
 /// the next HTML block is one without elements.
 struct Skip {
     open: Vec<SkippedElement>,
+    /// The indices in `open` of the elements of each name, the innermost last.
+    named: Vec<(&'static str, Vec<usize>)>,
     until: Option<&'static str>,
     raw: Option<&'static str>,
     depth: usize,
@@ -271,6 +271,19 @@ struct SkippedElement {
     kind: SkippedKind,
     /// Its tags follow the rules of foreign content: no raw text elements, and a `/>` ends an element.
     foreign: bool,
+    /// The index of the innermost element around it that `is_barrier`. Only the innermost open element's count of HTML
+    /// elements changes, so this stays true while the element is open.
+    barrier: Option<usize>,
+    /// The index of the innermost integration point, itself or one around it.
+    integration: Option<usize>,
+}
+
+impl SkippedElement {
+    /// Whether an end tag, but `</template>`, does not reach out of it: an HTML element, or an integration point with one
+    /// open in it.
+    fn is_barrier(&self) -> bool {
+        matches!(self.kind, SkippedKind::Html | SkippedKind::Integration(1..))
+    }
 }
 
 enum SkippedKind {
@@ -281,34 +294,45 @@ enum SkippedKind {
 }
 
 impl Skip {
+    fn new(until: Option<&'static str>, depth: usize) -> Skip {
+        Skip { open: Vec::new(), named: Vec::new(), until, raw: None, depth }
+    }
+
+    /// The index of the innermost open element that `is_barrier`.
+    fn barrier(&self) -> Option<usize> {
+        let last = self.open.last()?;
+        if last.is_barrier() { Some(self.open.len() - 1) } else { last.barrier }
+    }
+
+    fn push(&mut self, name: &'static str, kind: SkippedKind, foreign: bool) {
+        let index = self.open.len();
+        let integration = if matches!(kind, SkippedKind::Integration(_)) { Some(index) } else { self.open.last().and_then(|element| element.integration) };
+        self.open.push(SkippedElement { name, kind, foreign, barrier: self.barrier(), integration });
+        match self.named.iter_mut().find(|(named, _)| *named == name) {
+            Some((_, indices)) => indices.push(index),
+            None => self.named.push((name, vec![index])),
+        }
+    }
+
+    /// Closes the element at `index` with those in it.
+    fn close(&mut self, index: usize) {
+        for element in self.open.drain(index..) {
+            if let Some((_, indices)) = self.named.iter_mut().find(|(named, _)| *named == element.name) {
+                indices.pop();
+            }
+        }
+    }
+
     /// The index in `open` of the element an end tag `name` ends. One of a foreign element ends it from any element in
     /// it but an HTML one, one of an HTML element does not reach out of an integration point, and `</template>` always
-    /// ends the innermost template. An end tag that ends an element pays for its search by closing what it looked
-    /// through; the others share `budget`, so that many of them in a deep element stay cheap. Once it is spent, each
-    /// looks through the innermost 64 only; one that would end an element further out is ignored, and what follows stays
-    /// hidden.
-    fn ended_by(&self, name: &str, budget: &mut usize) -> Option<usize> {
-        let template = name.eq_ignore_ascii_case("template");
-        let mut in_integration = false;
-        for (index, element) in self.open.iter().enumerate().rev() {
-            let looked_through = self.open.len() - index;
-            if looked_through > (*budget).max(64) {
-                *budget = 0;
-                return None;
-            }
-            let html = matches!(element.kind, SkippedKind::Html);
-            let blocked = !(template && html) && (matches!(element.kind, SkippedKind::Integration(1..)) || html && in_integration);
-            if !blocked && name.eq_ignore_ascii_case(element.name) {
-                return Some(index);
-            }
-            if !template && (blocked || html) {
-                *budget = budget.saturating_sub(looked_through);
-                return None;
-            }
-            in_integration |= matches!(element.kind, SkippedKind::Integration(_));
-        }
-        *budget = budget.saturating_sub(self.open.len());
-        None
+    /// ends the innermost template. This looks through no elements, so many end tags in a deep element stay cheap.
+    fn ended_by(&self, name: &str) -> Option<usize> {
+        let index = *self.named.iter().find(|(named, _)| name.eq_ignore_ascii_case(named))?.1.last()?;
+        let reached = name.eq_ignore_ascii_case("template") || self.barrier().is_none_or(|barrier| {
+            let html = matches!(self.open[barrier].kind, SkippedKind::Html);
+            index > barrier || index == barrier && html && self.open.last().and_then(|element| element.integration).is_none_or(|integration| integration < barrier)
+        });
+        reached.then_some(index)
     }
 }
 
@@ -685,7 +709,7 @@ impl Builder<'_, '_> {
             if rest.starts_with("<!--") {
                 // One without its end in this block goes on, over the markdown, into the next.
                 let Some(after) = after_comment(rest) else {
-                    self.skip = Some(Skip { open: Vec::new(), until: Some("-->"), raw: None, depth: self.stack.len() });
+                    self.skip = Some(Skip::new(Some("-->"), self.stack.len()));
                     break;
                 };
                 rest = after;
@@ -724,7 +748,10 @@ impl Builder<'_, '_> {
         let Some(name) = forbidden_contents(tag) else { return false };
         let foreign = matches!(name, "svg" | "math");
         if !(foreign && is_self_closing(tag)) {
-            self.skip = Some(Skip { open: vec![SkippedElement { name, kind: if foreign { SkippedKind::Foreign } else { SkippedKind::Html }, foreign }], until: None, raw: raw_text_element(tag), depth: self.stack.len() });
+            let mut skip = Skip::new(None, self.stack.len());
+            skip.push(name, if foreign { SkippedKind::Foreign } else { SkippedKind::Html }, foreign);
+            skip.raw = raw_text_element(tag);
+            self.skip = Some(skip);
         }
         true
     }
@@ -776,8 +803,8 @@ impl Builder<'_, '_> {
                     continue;
                 }
                 let name = name.split(|char: char| char.is_ascii_whitespace() || matches!(char, '>' | '/')).next().unwrap_or_default();
-                if let Some(index) = skip.ended_by(name, &mut self.skip_budget) {
-                    skip.open.truncate(index);
+                if let Some(index) = skip.ended_by(name) {
+                    skip.close(index);
                 } else if let Some(SkippedElement { kind: SkippedKind::Integration(html), .. }) = skip.open.last_mut() {
                     *html = html.saturating_sub(1);
                 }
@@ -793,13 +820,13 @@ impl Builder<'_, '_> {
             }
             let integration = ["annotation-xml", "desc", "foreignobject", "mi", "mn", "mo", "ms", "mtext", "title"].into_iter().find(|name| in_foreign && is_tag_name(&tag[1..], name));
             if let Some(name) = root {
-                skip.open.push(SkippedElement { name, kind: SkippedKind::Foreign, foreign: true });
+                skip.push(name, SkippedKind::Foreign, true);
             } else if let Some(name) = integration {
                 // MathML's `<annotation-xml>` holds HTML only when its `encoding` says so.
                 let html = name != "annotation-xml" || html_attribute(&tag[1 + name.len()..tag.len() - 1], "encoding").is_some_and(|encoding| encoding.eq_ignore_ascii_case("text/html") || encoding.eq_ignore_ascii_case("application/xhtml+xml"));
-                skip.open.push(SkippedElement { name, kind: if html { SkippedKind::Integration(0) } else { SkippedKind::Foreign }, foreign: !html });
+                skip.push(name, if html { SkippedKind::Integration(0) } else { SkippedKind::Foreign }, !html);
             } else if let Some(name) = [skip.open[0].name, "template"].into_iter().find(|name| is_tag_name(&tag[1..], name)) {
-                skip.open.push(SkippedElement { name, kind: if in_foreign { SkippedKind::Foreign } else { SkippedKind::Html }, foreign: in_foreign });
+                skip.push(name, if in_foreign { SkippedKind::Foreign } else { SkippedKind::Html }, in_foreign);
             } else if !in_foreign {
                 skip.raw = raw_text_element(tag);
                 const VOID: [&str; 13] = ["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"];
