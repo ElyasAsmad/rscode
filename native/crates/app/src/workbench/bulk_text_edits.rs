@@ -198,6 +198,8 @@ impl Workbench {
                 0 => {
                     if let Some(bytes) = decode_buffer(&pair["bytes"]) {
                         changed |= self.revert_model(scheme, target, &bytes, cx);
+                    } else if pair.get("bytes").is_none() {
+                        self.reload_provider_model(&pair["target"], cx);
                     }
                 }
                 // FileOperation.Delete
@@ -214,9 +216,9 @@ impl Workbench {
                         match bytes.as_deref() {
                             _ if path != *target => self.soft_revert_model(scheme, &path),
                             Some(bytes) => changed |= self.revert_model(scheme, &path, bytes, cx),
-                            // No model when the session asked, after the copy: this one was opened from the copied file,
-                            // so its unsaved text is the user's.
-                            None if pair.get("bytes").is_none() => {}
+                            // No model when the session asked, after the copy: unsaved text of this one is the user's. A
+                            // provider's text can be from a read before the copy (`with_host_text`), so a clean one reloads.
+                            None if pair.get("bytes").is_none() => self.reload_provider_model(&pair["target"], cx),
                             None => self.soft_revert_model(scheme, &path),
                         }
                     }

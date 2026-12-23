@@ -69,6 +69,38 @@ fn a_copy_leaves_a_model_opened_after_it_dirty(cx: &mut gpui::TestAppContext) {
     assert_eq!(tabs(&workbench, cx), [("a.txt".into(), "1alpha".into(), false)]);
 }
 
+/// A provider's text read before a create or copy can become a model after the session asked `hasModels`: the pair has no
+/// `bytes`, so the clean model reads the provider again. A dirty one keeps the user's text.
+#[gpui::test]
+fn a_provider_model_opened_late_reads_the_new_contents(cx: &mut gpui::TestAppContext) {
+    use crate::workbench::goto_symbol::tests::{answer, open};
+    let (workbench, cx, receiver, _) = open(cx, "bulk-provider-late-open", "alpha");
+    let text = |target: &Value, cx: &mut VisualTestContext| {
+        let path = Path::new(target["path"].as_str().unwrap()).to_path_buf();
+        workbench.read_with(cx, |workbench, _| workbench.editors.model("fake-fs", &path).map(|model| (model.document().lines.join("\n"), model.is_dirty())))
+    };
+    for operation in [0, 3] {
+        let target = json!({ "scheme": "fake-fs", "path": format!("/{operation}.txt") });
+        let pairs = json!([{ "target": target }]);
+        workbench.update_in(cx, |workbench, window, cx| {
+            let resource = target.clone();
+            workbench.with_host_text(target.clone(), window, cx, move |workbench, window, cx| drop(workbench.try_show_text_document(&resource, &json!({}), window, cx)));
+        });
+        answer(&receiver, "resolveTextContent", json!("old"), cx);
+        assert_eq!(text(&target, cx), Some(("old".into(), false)));
+        workbench.update(cx, |workbench, cx| workbench.models_after_file_operation(operation, &pairs, cx));
+        answer(&receiver, "resolveTextContent", json!("new"), cx);
+        assert_eq!(text(&target, cx), Some(("new".into(), false)), "operation {operation}");
+
+        type_text(&workbench, "1", cx);
+        let edited = text(&target, cx);
+        assert!(edited.as_ref().is_some_and(|(_, dirty)| *dirty));
+        workbench.update(cx, |workbench, cx| workbench.models_after_file_operation(operation, &pairs, cx));
+        answer(&receiver, "resolveTextContent", json!("newer"), cx);
+        assert_eq!(text(&target, cx), edited, "operation {operation}");
+    }
+}
+
 /// textFileEditorModelManager.ts `onDidRunWorkingCopyFileOperation` for a move onto an open model: the target model
 /// takes the dirty source's text and stays dirty, and the source's editor goes where the group shows the target already.
 #[gpui::test]
