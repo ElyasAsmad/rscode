@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use exthost::main_thread::serialized_error;
 use exthost::main_thread_bulk_edits::UndoStops;
+use exthost::rpc::decode_buffer;
 use gpui::Context;
 use serde_json::{Value, json};
 
@@ -181,7 +182,7 @@ impl Workbench {
         let Some(file) = file else {
             return Err(serialized_error(&format!("Unable to resolve resource {}", uri_string(scheme, path))));
         };
-        let bytes: Vec<u8> = serde_json::from_value(file["bytes"].clone()).expect("bytes from main_thread_bulk_edits.rs");
+        let bytes = decode_buffer(&file["bytes"]).expect("bytes from main_thread_bulk_edits.rs");
         Ok(TextDocument::from_bytes(scheme, path, &bytes, None, &self.languages, &settings))
     }
 
@@ -195,7 +196,7 @@ impl Workbench {
             match operation {
                 // FileOperation.Create
                 0 => {
-                    if let Ok(bytes) = serde_json::from_value::<Vec<u8>>(pair["bytes"].clone()) {
+                    if let Some(bytes) = decode_buffer(&pair["bytes"]) {
                         changed |= self.revert_model(scheme, target, &bytes, cx);
                     }
                 }
@@ -208,7 +209,7 @@ impl Workbench {
                 // FileOperation.Copy: workingCopyFileService.ts soft-reverts the target's dirty models, which then
                 // reload the copied file.
                 3 => {
-                    let bytes = serde_json::from_value::<Vec<u8>>(pair["bytes"].clone()).ok();
+                    let bytes = decode_buffer(&pair["bytes"]);
                     for path in self.model_paths_under(scheme, target) {
                         match bytes.as_deref().filter(|_| path == *target) {
                             Some(bytes) => changed |= self.revert_model(scheme, &path, bytes, cx),

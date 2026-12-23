@@ -40,9 +40,20 @@ fn a_copy_onto_a_dirty_model_reverts_it_to_the_copied_file(cx: &mut gpui::TestAp
     type_text(&workbench, "1", cx);
     std::fs::write(&b, "beta").unwrap();
     std::fs::copy(&b, &a).unwrap();
-    workbench.update(cx, |workbench, cx| workbench.models_after_file_operation(3, &json!([{ "source": uri(&b), "target": uri(&a), "bytes": b"beta".to_vec() }]), cx));
+    workbench.update(cx, |workbench, cx| workbench.models_after_file_operation(3, &json!([{ "source": uri(&b), "target": uri(&a), "bytes": exthost::rpc::encode_buffer(b"beta") }]), cx));
     cx.run_until_parked();
     assert_eq!(tabs(&workbench, cx), [("a.txt".into(), "beta".into(), false)]);
+}
+
+/// rscode#1624: the session reads a copied file's contents only when the workbench says a model has it open.
+#[gpui::test]
+fn the_workbench_names_the_targets_it_has_open(cx: &mut gpui::TestAppContext) {
+    let (workbench, cx, _, dir) = crate::workbench::goto_symbol::tests::open(cx, "bulk-has-models", "alpha");
+    let targets = json!([uri(&dir.join("closed.txt")), uri(&dir.join("a.txt")), {}]);
+    let request = exthost::session::ForwardedRequest { req: 1, proxy: "workbench", method: "hasModels".into(), args: vec![targets] };
+    let outcome = workbench.update_in(cx, |workbench, window, cx| workbench.handle_host_request(request, window, cx));
+    let crate::commands::Outcome::Ready(answer) = outcome else { panic!("the answer is not ready") };
+    assert_eq!(answer, Ok(json!([false, true, false])));
 }
 
 /// textFileEditorModelManager.ts `onDidRunWorkingCopyFileOperation` for a move onto an open model: the target model

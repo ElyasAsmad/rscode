@@ -162,7 +162,7 @@ fn provider_files<'a>(fs: &mut Providers, edits: impl IntoIterator<Item = &'a Va
             continue;
         }
         if let Ok(bytes) = files::read_file(fs, &resource(uri)) {
-            provider_files.push(json!({ "uri": uri, "bytes": bytes }));
+            provider_files.push(json!({ "uri": uri, "bytes": crate::rpc::encode_buffer(&bytes) }));
         }
     }
     provider_files
