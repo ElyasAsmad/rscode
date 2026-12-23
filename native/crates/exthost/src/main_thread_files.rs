@@ -628,16 +628,15 @@ impl WorkingCopyFiles for Providers<'_> {
     fn did_run(&mut self, operation: FileOperation, files: &[SourceTarget]) {
         // TextFileEditorModelManager listens first: a moved model continues at its target, a created or copied file's model
         // reverts to its new contents, which the session reads since the GPUI thread cannot call a provider. Only a target
-        // with a model is read: any other file can be of any size and nobody uses its contents.
+        // with a model is read: any other file can be of any size and nobody uses its contents. Its pair has no `bytes`;
+        // `null` is a failed read.
         let mut pairs = source_targets(files);
         if matches!(operation, FileOperation::Create | FileOperation::Copy) {
             let targets = files.iter().map(|file| uri(&file.target)).collect();
             let has_models = self.session.ask_workbench("workbench", "hasModels", vec![Value::Array(targets)]).and_then(Result::ok).unwrap_or_default();
             for (index, (pair, file)) in pairs.as_array_mut().expect("source_targets is an array").iter_mut().zip(files).enumerate() {
-                if has_models[index] == true
-                    && let Ok(bytes) = files::read_file(self, &file.target)
-                {
-                    pair["bytes"] = encode_buffer(&bytes);
+                if has_models[index] == true {
+                    pair["bytes"] = files::read_file(self, &file.target).map_or(Value::Null, |bytes| encode_buffer(&bytes));
                 }
             }
         }
@@ -717,6 +716,8 @@ mod tests {
             let pairs = pairs_after(operation, &[&closed, &open], json!([false, true]));
             assert_eq!(pairs[0].get("bytes"), None);
             assert_eq!(pairs[1]["bytes"], json!({ "$vsbuffer": "aGk=" }));
+            let unreadable = pairs_after(operation, &[&folder.join("missing.txt")], json!([true]));
+            assert_eq!(unreadable[0].get("bytes"), Some(&Value::Null), "a failed read is not a target without a model");
         }
         std::fs::remove_dir_all(&folder).unwrap();
     }

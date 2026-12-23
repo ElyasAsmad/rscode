@@ -56,6 +56,19 @@ fn the_workbench_names_the_targets_it_has_open(cx: &mut gpui::TestAppContext) {
     assert_eq!(answer, Ok(json!([false, true, false])));
 }
 
+/// A pair without `bytes` had no model when the session asked, after the copy: a model it has now was opened from the
+/// copied file, so its unsaved text stays dirty. `null` is a failed read, which soft-reverts.
+#[gpui::test]
+fn a_copy_leaves_a_model_opened_after_it_dirty(cx: &mut gpui::TestAppContext) {
+    let (workbench, cx, _, dir) = crate::workbench::goto_symbol::tests::open(cx, "bulk-copy-late-open", "alpha");
+    let a = dir.join("a.txt");
+    type_text(&workbench, "1", cx);
+    workbench.update(cx, |workbench, cx| workbench.models_after_file_operation(3, &json!([{ "source": uri(&dir.join("b.txt")), "target": uri(&a) }]), cx));
+    assert_eq!(tabs(&workbench, cx), [("a.txt".into(), "1alpha".into(), true)]);
+    workbench.update(cx, |workbench, cx| workbench.models_after_file_operation(3, &json!([{ "source": uri(&dir.join("b.txt")), "target": uri(&a), "bytes": null }]), cx));
+    assert_eq!(tabs(&workbench, cx), [("a.txt".into(), "1alpha".into(), false)]);
+}
+
 /// textFileEditorModelManager.ts `onDidRunWorkingCopyFileOperation` for a move onto an open model: the target model
 /// takes the dirty source's text and stays dirty, and the source's editor goes where the group shows the target already.
 #[gpui::test]

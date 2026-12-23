@@ -211,8 +211,12 @@ impl Workbench {
                 3 => {
                     let bytes = decode_buffer(&pair["bytes"]);
                     for path in self.model_paths_under(scheme, target) {
-                        match bytes.as_deref().filter(|_| path == *target) {
+                        match bytes.as_deref() {
+                            _ if path != *target => self.soft_revert_model(scheme, &path),
                             Some(bytes) => changed |= self.revert_model(scheme, &path, bytes, cx),
+                            // No model when the session asked, after the copy: this one was opened from the copied file,
+                            // so its unsaved text is the user's.
+                            None if pair.get("bytes").is_none() => {}
                             None => self.soft_revert_model(scheme, &path),
                         }
                     }
