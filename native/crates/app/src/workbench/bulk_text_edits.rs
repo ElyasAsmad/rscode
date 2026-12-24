@@ -339,6 +339,7 @@ impl Workbench {
     /// `TextFileEditorModel.revert`: the model takes the text of `bytes` and is clean.
     pub(super) fn revert_model(&mut self, scheme: &str, path: &Path, bytes: &[u8], cx: &mut Context<Self>) -> bool {
         let document = TextDocument::from_bytes(scheme, path, bytes, None, &self.languages, &self.settings.lock().unwrap());
+        self.cancel_provider_reload(scheme, path);
         let Some(model) = self.editors.model_mut(scheme, path) else { return false };
         let end = document_end(&model.document().lines);
         model.push_undo_stop();
