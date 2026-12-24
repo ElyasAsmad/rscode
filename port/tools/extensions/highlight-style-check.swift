@@ -70,7 +70,12 @@ var failed = false
     var times: [Double] = []
     for _ in 0..<7 {
         let start = Date()
-        _ = try? await webView.takeSnapshot(configuration: nil)
+        do {
+            _ = try await webView.takeSnapshot(configuration: nil)
+        } catch {
+            report("a snapshot for the paint time", false, "\(error)", "a snapshot")
+            exit(1)
+        }
         times.append(Date().timeIntervalSince(start) * 1000)
     }
     return times.sorted()[3]
@@ -101,6 +106,8 @@ Task { @MainActor in
     let limit = plain * 3 + 10
     let answer = await evaluate("(() => { const { CSS, Highlight } = frames[0]; const mark = frames[0].mark = new Highlight(); return [CSS.highlights.set('mark', mark) === CSS.highlights, CSS.highlights.set('1 odd)', new Highlight()).size, CSS.highlights.get('mark') === mark].join(); })()")
     report("the registry answers as before", answer == "true,2,true", answer, "true,2,true")
+    let names = await evaluate("(() => { const { CSS, Highlight } = frames[0]; return ['', 'initial', 'inherit', 'unset', ''].map(name => { const highlight = new Highlight(); try { return CSS.highlights.set(name, highlight) === CSS.highlights && CSS.highlights.get(name) === highlight; } catch (error) { return error.name; } finally { CSS.highlights.delete(name); } }).join(); })()")
+    report("an empty name and a CSS-wide keyword are registered as before", names == "true,true,true,true,true", names, "true,true,true,true,true")
     await rendered()
     let empty = await paintTime()
     report("an empty highlight does not slow a paint down", empty < limit, String(format: "%.1f ms", empty), String(format: "below %.1f ms", limit))

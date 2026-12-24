@@ -21,8 +21,12 @@
       set.call(this, name, highlight);
       const key = String(name);
       if (!names.has(key)) {
-        names.add(key);
-        sheet.insertRule(`::highlight(${CSS.escape(key)}) { --rscode-highlight: 0; }`);
+        try {
+          sheet.insertRule(`::highlight(${CSS.escape(key)}) { --rscode-highlight: 0; }`);
+          names.add(key);
+        } catch {
+          // The registry takes '', which no selector can name: it stays registered, without a rule.
+        }
       }
       if (!document.adoptedStyleSheets.includes(sheet)) {
         document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
