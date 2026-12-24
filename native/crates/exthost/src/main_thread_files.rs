@@ -120,6 +120,22 @@ impl MainThreadFiles {
         }
     }
 
+    /// The capabilities of the registered provider of `scheme`.
+    fn registered(&self, scheme: &str) -> Option<u32> {
+        match scheme {
+            "file" | files::user_data::SCHEME => Some(files::disk::CAPABILITIES),
+            "vscode" => Some(settings_file_system::CAPABILITIES),
+            LAYOUT_SETTINGS_SCHEME => Some(LAYOUT_CAPABILITIES),
+            DEBUG_MEMORY_SCHEME => Some(files::PATH_CASE_SENSITIVE | files::FILE_OPEN_READ_WRITE_CLOSE),
+            _ => self.providers.get(scheme).map(|provider| provider.capabilities),
+        }
+    }
+
+    /// `FileService.hasProvider`: activates nothing.
+    pub fn has_provider(&self, scheme: &str) -> bool {
+        self.registered(scheme).is_some()
+    }
+
     /// The `$onFileEvent` arguments of the disk changes seen since the last call.
     pub fn take_events(&mut self) -> Vec<Value> {
         let mut events = Vec::new();
@@ -408,23 +424,16 @@ impl FileSystem for Providers<'_> {
     /// `FileService.activateProvider`: asks the host to activate `onFileSystem:<scheme>` extensions once, and waits
     /// for them only while the scheme has no provider yet.
     fn capabilities(&mut self, scheme: &str) -> Option<u32> {
-        let registered = |main_thread: &MainThreadFiles| match scheme {
-            "file" | files::user_data::SCHEME => Some(files::disk::CAPABILITIES),
-            "vscode" => Some(settings_file_system::CAPABILITIES),
-            LAYOUT_SETTINGS_SCHEME => Some(LAYOUT_CAPABILITIES),
-            DEBUG_MEMORY_SCHEME => Some(files::PATH_CASE_SENSITIVE | files::FILE_OPEN_READ_WRITE_CLOSE),
-            _ => main_thread.providers.get(scheme).map(|provider| provider.capabilities),
-        };
         let main_thread = files(self.session);
         if main_thread.activation_schemes.contains(scheme) && main_thread.activated_schemes.insert(scheme.to_owned()) {
             let event = json!(format!("onFileSystem:{scheme}"));
-            if registered(main_thread).is_some() {
+            if main_thread.has_provider(scheme) {
                 self.session.notify("ExtHostExtensionService", "$activateByEvent", vec![event, json!(0)]);
             } else if let Err(err) = self.session.request("ExtHostExtensionService", "$activateByEvent", vec![Arg::Json(event), Arg::Json(json!(0))], None) {
                 eprintln!("[exthost] activating onFileSystem:{scheme} failed: {err}");
             }
         }
-        registered(files(self.session))
+        files(self.session).registered(scheme)
     }
 
     fn stat(&mut self, resource: &Resource) -> files::Result<Stat> {
